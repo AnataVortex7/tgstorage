@@ -67,7 +67,7 @@ if ADMIN_TOTP_SECRET:
         raise RuntimeError('ADMIN_TOTP_SECRET चुकीचा आहे (base32 अक्षरं A-Z आणि 2-7 हवीत)')
 STEALTH_TRIGGER = os.environ.get('STEALTH_TRIGGER', '').strip()          # असेल तर अनोळखीला उत्तरच नाही
 STEPUP_SECS = int(float(os.environ.get('STEPUP_MINUTES', '10')) * 60)
-SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl', 'kn', 'kg', 'ky'}                            # यासाठी ताजा 2FA code लागतो
+SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl', 'kn', 'kg', 'ky', 'kz'}                            # यासाठी ताजा 2FA code लागतो
 KOYEB_DEFAULT = [os.environ.get('KOYEB_URL', '').rstrip('/')]
 AGENT_MASTER = os.environ.get('AGENT_MASTER') or hashlib.sha256(
     f'agent|{COLAB_SECRET}|{TG_TOKEN}'.encode()).hexdigest()
@@ -423,12 +423,13 @@ def tk_view(tok):
          {'text': '10 GB', 'callback_data': f'ks:{tok}:10240'},
          {'text': '50 GB', 'callback_data': f'ks:{tok}:51200'},
          {'text': '✏️', 'callback_data': f'kc:{tok}'}],
+        [{'text': '♻️ Rotate token (नवा token, backups तसेच)', 'callback_data': f'kr:{tok}'}],
         [{'text': '🔄 Refresh', 'callback_data': f'kv:{tok}'}, {'text': '🗑 Revoke', 'callback_data': f'kx:{tok}'}],
         [{'text': '⬅️ Tokens', 'callback_data': 'kl'}]]}
     return '\n'.join(lines), kb
 
 def tk_callback(uid, chat, mid, parts, ans):
-    """Callbacks kl / kn / kv / kg / ks / kc / kx / ky. Returns True if handled."""
+    """Callbacks kl / kn / kv / kg / ks / kc / kx / ky / kr / kz. Returns True if handled."""
     kind, arg = parts[0], (parts[1] if len(parts) > 1 else '')
     if kind == 'kl':
         ans(); show(chat, mid, *tk_list_view()); return True
@@ -464,6 +465,24 @@ def tk_callback(uid, chat, mid, parts, ans):
                         "पुसल्या जातात. Telegram मधल्या backup files तशाच राहतात.",
              {'inline_keyboard': [[{'text': '🗑 हो, रद्द करा', 'callback_data': f'ky:{arg}'}],
                                   [{'text': '⬅️ नको', 'callback_data': f'kv:{arg}'}]]})
+        return True
+    if kind == 'kr':
+        ans()
+        show(chat, mid, f"♻️ <b>{esc(t['name'])}</b> चा token बदलायचा?\n\n"
+                        "नवा token तयार होतो आणि <b>जुना लगेच बंद</b> होतो. Backups, limit आणि history "
+                        "<b>तशीच राहते</b> — काहीही delete होत नाही.\n"
+                        "⚠️ ज्या server/app मध्ये जुना token टाकलेला आहे (उदा. <code>TGBAK_TOKEN</code> env) तिथे नवा टाकेपर्यंत "
+                        "backup/restore चालणार नाही. चालू असलेला upload तुटू शकतो.",
+             {'inline_keyboard': [[{'text': '♻️ हो, token बदला', 'callback_data': f'kz:{arg}'}],
+                                  [{'text': '⬅️ नको', 'callback_data': f'kv:{arg}'}]]})
+        return True
+    if kind == 'kz':
+        nt = token_manager.rotate_token(arg)
+        if not nt:
+            ans('Token सापडला नाही', True); return True
+        ans('♻️ नवा token तयार')
+        text, kb = tk_view(nt['token'])
+        show(chat, mid, '✅ <b>Token बदलला.</b> जुना token बंद झाला; backups तसेच आहेत. नवा token खाली 👇 — तो env/config मध्ये टाका.\n\n' + text, kb)
         return True
     if kind == 'ky':
         token_manager.revoke_token(arg)
@@ -507,7 +526,7 @@ def on_callback(cbid, uid, chat, mid, data):
         ans('🔑 2FA code लागतो')
         tg('sendMessage', chat_id=chat, text='🔑 सुरक्षेसाठी Authenticator app मधला 6 अंकी code पाठवा.\nरद्द: /cancel')
         return
-    if kind in ('kl', 'kn', 'kv', 'kg', 'ks', 'kc', 'kx', 'ky') and tk_callback(uid, chat, mid, parts, ans):
+    if kind in ('kl', 'kn', 'kv', 'kg', 'ks', 'kc', 'kx', 'ky', 'kr', 'kz') and tk_callback(uid, chat, mid, parts, ans):
         return
     if kind == 'rgl':
         ans(); t, kb = rg_list_view(); show(chat, mid, t, kb); return
@@ -750,6 +769,7 @@ def token_cmd(chat, text):
     /setlimit <token_or_name> <limit_mb> — Set max limit in MB for a token
     /listtokens or /tokens — List all active tokens, limits, & backup status
     /revoketoken <token_or_name> — Revoke/delete a token (state stored in MongoDB)
+    /rotatetoken <token_or_name> — NEW token string, old one dies, backups/limit are kept
     """
     cmd, _, arg = text.partition(" ")
     cmd, arg = cmd.split("@")[0].lower(), arg.strip()
@@ -810,6 +830,18 @@ def token_cmd(chat, text):
             return
         _send_token_guide(chat, ti)
 
+    elif cmd in ("/rotatetoken", "/refreshtoken"):
+        if not arg:
+            tg("sendMessage", chat_id=chat, text="⚠️ <b>वापर:</b> <code>/rotatetoken &lt;token_किंवा_नाव&gt;</code>", parse_mode="HTML")
+            return
+        nt = token_manager.rotate_token(arg)
+        if nt:
+            tg("sendMessage", chat_id=chat, parse_mode="HTML", text=(
+                f"♻️ <b>{esc(nt['name'])}</b> चा token बदलला. जुना लगेच बंद; {len(nt['backups'])} backups आणि limit तसेच आहेत.\n\n"
+                f"🔑 नवा token: <code>{nt['token']}</code>\n\nहा <code>TGBAK_TOKEN</code> म्हणून env/config मध्ये टाका."))
+        else:
+            tg("sendMessage", chat_id=chat, text=f"❌ '{esc(arg)}' सापडला नाही.", parse_mode="HTML")
+
     elif cmd in ("/revoketoken", "/deltoken"):
         if not arg:
             tg("sendMessage", chat_id=chat, text="⚠️ <b>वापर:</b> <code>/revoketoken &lt;token_किंवा_नाव&gt;</code>", parse_mode="HTML")
@@ -821,7 +853,7 @@ def token_cmd(chat, text):
             tg("sendMessage", chat_id=chat, text=f"❌ '{esc(arg)}' सापडला नाही.", parse_mode="HTML")
 
 def on_message(uid, chat, text, mid=None):
-    if text.split(' ', 1)[0].split('@')[0].lower() in ('/token', '/newtoken', '/addtoken', '/setlimit', '/listtokens', '/tokens', '/revoketoken', '/deltoken', '/tokenhelp', '/tokenguide'):
+    if text.split(' ', 1)[0].split('@')[0].lower() in ('/token', '/newtoken', '/addtoken', '/setlimit', '/listtokens', '/tokens', '/revoketoken', '/deltoken', '/rotatetoken', '/refreshtoken', '/tokenhelp', '/tokenguide'):
         token_cmd(chat, text); return
 
     if text.split(' ', 1)[0].split('@')[0].lower() in ('/servers', '/addserver', '/delserver'):

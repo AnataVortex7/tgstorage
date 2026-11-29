@@ -117,6 +117,7 @@ Secret बनवण्याच्या commands:
 * Bot → 📦 Storage मध्ये 🧠 RAM वापर दिसतो. 400 MB च्या वर गेला तर `MAX_ACCOUNTS` कमी करा.
 
 ## 🔑 Token Backup (rclone-सारखा) — bot menu → **🔑 Backup Tokens** (buttons) किंवा `/newtoken`, `/tokenhelp`, `/tokens`, `/setlimit`, `/revoketoken`
+* **♻️ Rotate token** (token उघडा → ♻️, किंवा `/rotatetoken <नाव>`): *नवा* token string तयार होतो, **जुना लगेच बंद**, पण backups / limit / history / Telegram sync / server cache तसेच राहतात (Revoke सारखं काही delete होत नाही). 2FA (असेल तर) लागतो. नंतर नवा token `TGBAK_TOKEN` म्हणून client मध्ये टाका; चालू असलेला upload तुटू शकतो (tgbak परत चालवा).
 * Buttons: token list → ➕ नवा Token (नाव + optional limit) · token उघडा: backups/status, 📖 Guide, limit (2/10/50 GB/✏️ custom), 🔄, 🗑 Revoke (confirm). Token तयार करणं / guide / revoke ला 2FA (असेल तर) लागतो.
 * Token, limit, backup history, parts आणि Telegram-sync status **MongoDB** (`backup_tokens`, `MONGO_URI`) मध्ये save — redeploy नंतर टिकतात.
   Mongo नसेल तर फक्त local JSON — bot इशारा देतो. जुना JSON आपोआप Mongo मध्ये migrate होतो.

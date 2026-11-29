@@ -296,6 +296,39 @@ def revoke_token(token_or_name):
     shutil.rmtree(os.path.join(CACHE_DIR, tok), ignore_errors=True)   # local cache copies
     return True
 
+def rotate_token(token_or_name):
+    """Give a token a NEW secret string. Everything else stays: name, limit, topic, the whole backup history,
+    Telegram sync state and the local cache copies. The old string stops working immediately.
+    Returns the new token view, or None when the token does not exist. (Unlike revoke_token nothing is deleted.)"""
+    with _lock:
+        _ensure_loaded()
+        old = _find(token_or_name)
+        if not old:
+            return None
+        new = "bk_tok_" + secrets.token_hex(16)
+        while new in _tokens:
+            new = "bk_tok_" + secrets.token_hex(16)
+        info = _tokens.pop(old)
+        info["token"] = new
+        info["rotated_at"] = time.time()
+        # the local cache folder is named after the token: move it and fix the stored part paths
+        old_dir, new_dir = os.path.join(CACHE_DIR, old), os.path.join(CACHE_DIR, new)
+        if os.path.isdir(old_dir):
+            try:
+                os.rename(old_dir, new_dir)
+                for e in info["backups"]:
+                    for p in e["parts"]:
+                        path = p.get("path")
+                        if path and path.startswith(old_dir + os.sep):
+                            p["path"] = new_dir + path[len(old_dir):]
+            except OSError as ex:                      # paths are absolute, so they stay valid in the old folder
+                _log(f"rotate: could not move cache folder ({ex}) - parts stay in the old folder")
+        _tokens[new] = info
+        _dirty_del.add(old)
+        _dirty.discard(old)
+        _persist(new)                                  # Mongo: new record is written first, then the old one is deleted
+        return _view(info)
+
 def _safe_unlink(path):
     try:
         if path and os.path.commonpath([os.path.abspath(path), CACHE_DIR]) == CACHE_DIR:
