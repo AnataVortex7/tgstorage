@@ -67,7 +67,7 @@ if ADMIN_TOTP_SECRET:
         raise RuntimeError('ADMIN_TOTP_SECRET चुकीचा आहे (base32 अक्षरं A-Z आणि 2-7 हवीत)')
 STEALTH_TRIGGER = os.environ.get('STEALTH_TRIGGER', '').strip()          # असेल तर अनोळखीला उत्तरच नाही
 STEPUP_SECS = int(float(os.environ.get('STEPUP_MINUTES', '10')) * 60)
-SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl'}                            # यासाठी ताजा 2FA code लागतो
+SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl', 'kn', 'kg', 'ky'}                            # यासाठी ताजा 2FA code लागतो
 KOYEB_DEFAULT = [os.environ.get('KOYEB_URL', '').rstrip('/')]
 AGENT_MASTER = os.environ.get('AGENT_MASTER') or hashlib.sha256(
     f'agent|{COLAB_SECRET}|{TG_TOKEN}'.encode()).hexdigest()
@@ -267,6 +267,7 @@ def main_kb():
     rows.append([{'text': f'📱 ReelGuard APKs ({len(RGS)})', 'callback_data': 'rgl'}])
     rows.append([{'text': '🌐 सगळ्यांचा Job URL बदला', 'callback_data': 'ua'}])
     rows.append([{'text': '👤 Telegram Accounts', 'callback_data': 'ta'}])
+    rows.append([{'text': f'🔑 Backup Tokens ({len(token_manager.list_tokens())})', 'callback_data': 'kl'}])
     rows.append([{'text': '📦 Storage (Backup Browser)', 'callback_data': 'sb'}])
     if re.match(r'^https://', os.environ.get('WEB_URL', '')):
         rows.append([{'text': '📊 सगळ्या Servers चे stats', 'url': os.environ['WEB_URL'].rstrip('/') + '/memory'}])
@@ -371,6 +372,104 @@ def pc_kb(pcid):
     rows.append([{'text': '⬅️ Back', 'callback_data': 'm'}])
     return {'inline_keyboard': rows}
 
+# ── 🔑 Backup Tokens: buttons (same features as the /newtoken … commands) ───────────────────
+def _fmt_mb(mb):
+    return f"{mb / 1024:.0f} GB" if mb >= 1024 and mb % 1024 == 0 else f"{mb} MB"
+
+def _fmt_bytes(n):
+    n = float(n)
+    for u in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if n < 1024 or u == 'TB':
+            return f"{n:.0f} {u}" if u == 'B' else f"{n:.1f} {u}"
+        n /= 1024
+
+def _bk_status(b):
+    return '✅ TG' if b.get('tg_synced') else ('❌ lost' if b.get('tg_lost') else '⏳ sync')
+
+def tk_list_view():
+    toks = sorted(token_manager.list_tokens(), key=lambda t: t['name'].lower())
+    mongo = token_manager.storage_mode() == 'mongo'
+    lines = ['🔑 <b>Backup Tokens</b>' + ('' if mongo else '  ⚠️ <i>(Mongo नाही — state redeploy वर जाईल)</i>'), '']
+    rows = []
+    for t in toks:
+        lb = t.get('last_backup')
+        lines.append(f"• <b>{esc(t['name'])}</b> — limit {_fmt_mb(t['limit_mb'])} · {len(t['backups'])} backups"
+                     + (f" · शेवटचा {_bk_status(lb)}" if lb else ''))
+        rows.append([{'text': f"🔑 {t['name']}", 'callback_data': f"kv:{t['token']}"}])
+    if not toks:
+        lines.append('अजून एकही token नाही. खालचं <b>➕ नवा Token</b> दाबा.')
+    rows.append([{'text': '➕ नवा Token', 'callback_data': 'kn'}])
+    rows.append([{'text': '🔄 Refresh', 'callback_data': 'kl'}, {'text': '⬅️ Back', 'callback_data': 'm'}])
+    return '\n'.join(lines), {'inline_keyboard': rows}
+
+def tk_view(tok):
+    t = token_manager.get_token(tok)
+    if not t:
+        return None, None
+    lines = [f"🔑 <b>{esc(t['name'])}</b>", f"Limit / backup: <b>{_fmt_mb(t['limit_mb'])}</b>",
+             f"Token: <code>{t['token']}</code>", '']
+    if not t['backups']:
+        lines.append('एकही backup नाही')
+    for b in reversed(t['backups'][-5:]):
+        lines.append(f"📦 {esc(b.get('orig_name') or b['filename'])} · {_fmt_bytes(b['size'])} · "
+                     f"{len(b['parts'])} part{'s' if len(b['parts']) > 1 else ''} · {_bk_status(b)} · "
+                     f"{time.strftime('%d %b %H:%M', time.localtime(b['timestamp']))}")
+    if len(t['backups']) > 5:
+        lines.append(f"… आणि {len(t['backups']) - 5} जुने")
+    kb = {'inline_keyboard': [
+        [{'text': '📖 Guide + commands', 'callback_data': f'kg:{tok}'}],
+        [{'text': '⚙️ Limit:', 'callback_data': f'kv:{tok}'},
+         {'text': '2 GB', 'callback_data': f'ks:{tok}:2048'},
+         {'text': '10 GB', 'callback_data': f'ks:{tok}:10240'},
+         {'text': '50 GB', 'callback_data': f'ks:{tok}:51200'},
+         {'text': '✏️', 'callback_data': f'kc:{tok}'}],
+        [{'text': '🔄 Refresh', 'callback_data': f'kv:{tok}'}, {'text': '🗑 Revoke', 'callback_data': f'kx:{tok}'}],
+        [{'text': '⬅️ Tokens', 'callback_data': 'kl'}]]}
+    return '\n'.join(lines), kb
+
+def tk_callback(uid, chat, mid, parts, ans):
+    """Callbacks kl / kn / kv / kg / ks / kc / kx / ky. Returns True if handled."""
+    kind, arg = parts[0], (parts[1] if len(parts) > 1 else '')
+    if kind == 'kl':
+        ans(); show(chat, mid, *tk_list_view()); return True
+    if kind == 'kn':
+        PENDING[uid] = ('ktnew',)
+        ans()
+        tg('sendMessage', chat_id=chat, parse_mode='HTML', text=(
+            '➕ नवीन token साठी <b>नाव</b> पाठवा, हवं तर limit MB मध्ये.\n'
+            'उदा: <code>Akshay_PC</code> किंवा <code>Akshay_PC 20480</code> (default 10 GB)\nरद्द: /cancel'))
+        return True
+    t = token_manager.get_token(arg) if arg else None
+    if not t:
+        ans('Token सापडला नाही', True); return True
+    if kind == 'kv':
+        ans(); show(chat, mid, *tk_view(arg)); return True
+    if kind == 'kg':
+        ans('✅ Guide पाठवतोय'); _send_token_guide(chat, t); return True
+    if kind == 'ks':
+        mb = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        if not mb:
+            ans('चुकीचं', True); return True
+        token_manager.set_limit(arg, mb)
+        ans(f'✅ Limit {_fmt_mb(mb)}'); show(chat, mid, *tk_view(arg)); return True
+    if kind == 'kc':
+        PENDING[uid] = ('ktlim', arg)
+        ans()
+        tg('sendMessage', chat_id=chat, parse_mode='HTML',
+           text=f"✏️ <b>{esc(t['name'])}</b> साठी नवा limit MB मध्ये पाठवा (उदा. <code>20480</code> = 20 GB)\nरद्द: /cancel")
+        return True
+    if kind == 'kx':
+        ans()
+        show(chat, mid, f"🗑 <b>{esc(t['name'])}</b> token रद्द करायचा?\n\nToken लगेच काम करणं बंद करतो आणि server वरच्या local copies "
+                        "पुसल्या जातात. Telegram मधल्या backup files तशाच राहतात.",
+             {'inline_keyboard': [[{'text': '🗑 हो, रद्द करा', 'callback_data': f'ky:{arg}'}],
+                                  [{'text': '⬅️ नको', 'callback_data': f'kv:{arg}'}]]})
+        return True
+    if kind == 'ky':
+        token_manager.revoke_token(arg)
+        ans('🗑 रद्द केला'); show(chat, mid, *tk_list_view()); return True
+    return False
+
 def show(chat, mid, text, kb):
     if mid:
         tg('editMessageText', chat_id=chat, message_id=mid, text=text, parse_mode='HTML',
@@ -407,6 +506,8 @@ def on_callback(cbid, uid, chat, mid, data):
         PENDING[uid] = ('otp', data, chat, mid, 0)
         ans('🔑 2FA code लागतो')
         tg('sendMessage', chat_id=chat, text='🔑 सुरक्षेसाठी Authenticator app मधला 6 अंकी code पाठवा.\nरद्द: /cancel')
+        return
+    if kind in ('kl', 'kn', 'kv', 'kg', 'ks', 'kc', 'kx', 'ky') and tk_callback(uid, chat, mid, parts, ans):
         return
     if kind == 'rgl':
         ans(); t, kb = rg_list_view(); show(chat, mid, t, kb); return
@@ -750,6 +851,26 @@ def on_message(uid, chat, text, mid=None):
         else:
             PENDING[uid] = pend[:4] + (tries,)
             tg('sendMessage', chat_id=chat, text=f'❌ चुकीचा code. {3 - tries} प्रयत्न बाकी (किंवा /cancel).')
+        return
+    if pend and pend[0] == 'ktnew' and text and not text.startswith('/'):
+        bits = text.split()
+        limit_mb = int(bits[1]) if len(bits) > 1 and bits[1].isdigit() else 10240
+        PENDING.pop(uid, None)
+        try:
+            ti = token_manager.create_token(bits[0], limit_mb=limit_mb)
+        except ValueError as e:
+            tg('sendMessage', chat_id=chat, text=f'❌ {e} — दुसरं नाव द्या (➕ पुन्हा दाबा).'); return
+        _send_token_guide(chat, ti, new=True)
+        show(chat, None, *tk_view(ti['token']))
+        return
+    if pend and pend[0] == 'ktlim' and text and not text.startswith('/'):
+        if not text.strip().isdigit() or int(text) < 1:
+            tg('sendMessage', chat_id=chat, text='❌ फक्त MB ची संख्या पाठवा (किंवा /cancel)'); return
+        PENDING.pop(uid, None)
+        if token_manager.set_limit(pend[1], int(text)):
+            show(chat, None, *tk_view(pend[1]))
+        else:
+            tg('sendMessage', chat_id=chat, text='❌ Token सापडला नाही')
         return
     if pend and pend[0] == 'rgpass' and text and not text.startswith('/'):
         if len(text.strip()) < 4:

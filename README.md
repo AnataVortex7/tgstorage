@@ -116,7 +116,8 @@ Secret बनवण्याच्या commands:
 * 512 MB ओळखलं तर defaults आपोआप: `MAX_ACCOUNTS=3`, `DISK_CACHE_GB=1`. Outbound limit नसल्याने `BW_LIMIT_GB=100000`. सगळे env ने बदलता येतात.
 * Bot → 📦 Storage मध्ये 🧠 RAM वापर दिसतो. 400 MB च्या वर गेला तर `MAX_ACCOUNTS` कमी करा.
 
-## 🔑 Token Backup (rclone-सारखा) — `/newtoken`, `/tokenhelp`, `/tokens`, `/setlimit`, `/revoketoken`
+## 🔑 Token Backup (rclone-सारखा) — bot menu → **🔑 Backup Tokens** (buttons) किंवा `/newtoken`, `/tokenhelp`, `/tokens`, `/setlimit`, `/revoketoken`
+* Buttons: token list → ➕ नवा Token (नाव + optional limit) · token उघडा: backups/status, 📖 Guide, limit (2/10/50 GB/✏️ custom), 🔄, 🗑 Revoke (confirm). Token तयार करणं / guide / revoke ला 2FA (असेल तर) लागतो.
 * Token, limit, backup history, parts आणि Telegram-sync status **MongoDB** (`backup_tokens`, `MONGO_URI`) मध्ये save — redeploy नंतर टिकतात.
   Mongo नसेल तर फक्त local JSON — bot इशारा देतो. जुना JSON आपोआप Mongo मध्ये migrate होतो.
 * **Client (कोणत्याही server वर):** `curl -fsSL <WEB_URL>/hapi/rclone/client -o /usr/local/bin/tgbak && chmod +x /usr/local/bin/tgbak`
