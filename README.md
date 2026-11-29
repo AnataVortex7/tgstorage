@@ -129,7 +129,8 @@ Secret बनवण्याच्या commands:
   हाताने जोडायचं तर: `cat NAME.p* > NAME`.
 * Upload 32 MB तुकड्यांत, resumable (प्रॉक्सी/timeout वर अवलंबून नाही); restore `Range` support, तुटला तर client पुढे चालू ठेवतो.
 * Raw HTTP: `POST /hapi/rclone/backup/<token>` (Content-Length, ~`MAX_BODY_GB`=4) · `GET /hapi/rclone/list/<token>` · `GET /hapi/rclone/restore/<token>[?file=<नाव>]`.
-* Env: `TOKEN_KEEP` (30 backups/token), `TOKEN_SYNC_SEC` (600), `TOKEN_DISK_GB` (13), `TOKEN_PART_MB` (1990), `MAX_BODY_GB` (4).
+* **Retention:** backups per token are **unlimited**, but of each *file name* only the newest `TOKEN_KEEP` (default **3**) versions stay in the list. A new backup with the same name replaces the oldest version: its local copy is removed and its Telegram message is deleted (`TOKEN_TG_DELETE=0` keeps the Telegram copies; the bot needs the *Delete messages* admin right, otherwise the ids stay queued and are retried). The newest version that is already safe on Telegram is never dropped while a newer one is still uploading. `tgbak list` shows max 3 versions per name; `tgbak restore` = newest; `tgbak restore <file name>` = newest version of that name; `tgbak restore <full listed name>` = that exact (older) version.
+* Env: `TOKEN_KEEP` (versions per file name, default 3), `TOKEN_TG_DELETE` (1), `TOKEN_SYNC_SEC` (600), `TOKEN_DISK_GB` (13), `TOKEN_PART_MB` (1990), `MAX_BODY_GB` (4).
 * **Restart-safe restore:** backup Telegram वर पोहोचला की (`tgbak backup` 🔒 दाखवतो) server restart/redeploy/disk-wipe नंतरही restore होतो — तो भाग Telegram मधून server disk वर खेचला जातो आणि त्याच क्षणी user ला stream होतो (disk भरली असेल तर थेट pass-through). Restart नंतर Telegram client सुरू होईपर्यंत `503` + retry, client आपोआप थांबून पुढे चालू ठेवतो.
 * ⚠️ Backup आधी server disk वर येतो, मग Telegram ला जातो — मोठ्या backups साठी server ला तेवढी free disk हवी (नसेल तर server `507` देतो).
 * Token चं *नाव* password म्हणून चालत नाही — फक्त पूर्ण token.

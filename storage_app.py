@@ -5621,7 +5621,8 @@ def run_token_sync_loop():
 
                 try:
                     mid = tg(_up(), timeout=3600)
-                    token_manager.mark_part_synced(tok_info["token"], e["filename"], pname, mid, topic_id=tid)
+                    if not token_manager.mark_part_synced(tok_info["token"], e["filename"], pname, mid, topic_id=tid):
+                        token_manager.add_trash(tok_info["token"], [mid])      # version was replaced while uploading
                     db_exec("""INSERT OR IGNORE INTO files (group_id, msg_id, topic_id, folder_path, filename, size, mime_type)
                                VALUES (?, ?, ?, ?, ?, ?, ?)""",
                             (gid, mid, tid, t_name, pname, psize, "application/octet-stream"))
@@ -5631,6 +5632,32 @@ def run_token_sync_loop():
                 except Exception as ex:
                     print(f"[token_sync] sync failed for '{pname}': {ex}", flush=True)
                 time.sleep(5)
+
+            # delete the Telegram copies of backup versions that were replaced (only the newest TOKEN_KEEP per name stay)
+            for tok, ids in token_manager.pending_trash():
+                gid = _resolve_backup_gid()
+                if not gid:
+                    break
+                for i in range(0, len(ids), 100):
+                    chunk = ids[i:i + 100]
+
+                    async def _del(chunk=chunk):
+                        try:
+                            return await _tg_client.delete_messages(gid, chunk)
+                        except Exception:
+                            if not _tg_user:
+                                raise
+                            return await _tg_user.delete_messages(gid, chunk)
+                    try:
+                        tg(_del(), timeout=90)
+                        for mid_ in chunk:
+                            db_exec("DELETE FROM files WHERE group_id=? AND msg_id=?", (gid, mid_))
+                        token_manager.clear_trash(tok, chunk)
+                        _changed(gid)
+                        print(f"[token_sync] deleted {len(chunk)} old backup message(s) from Telegram", flush=True)
+                    except Exception as ex:      # e.g. bot has no 'Delete messages' right: ids stay queued, retried next round
+                        print(f"[token_sync] could not delete old backup messages ({ex}) - will retry", flush=True)
+                        break
         except Exception as ex:
             print(f"[token_sync] worker error: {ex}", flush=True)
             time.sleep(30)

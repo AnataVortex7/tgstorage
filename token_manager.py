@@ -40,7 +40,10 @@ def _env_float(name, default):
     except (TypeError, ValueError):
         return default
 
-KEEP_PER_TOKEN = max(1, _env_int("TOKEN_KEEP", 30))     # backups remembered per token
+# Retention: UNLIMITED backups per token, but only the newest KEEP_PER_NAME versions of each *file name* stay in the list
+# (a backup with the same name replaces the oldest of its versions). Telegram copies of dropped versions are deleted too.
+KEEP_PER_NAME = max(1, _env_int("TOKEN_KEEP", 3))
+TG_DELETE_OLD = os.environ.get("TOKEN_TG_DELETE", "1").strip().lower() not in ("0", "false", "no", "off")
 COLL_NAME = "backup_tokens"
 
 _lock = threading.RLock()
@@ -336,6 +339,64 @@ def _safe_unlink(path):
     except OSError:
         pass
 
+def _entry_synced(e):
+    return bool(e["parts"]) and all(p.get("tg_synced") for p in e["parts"])
+
+def _prune_name(info, orig_name):
+    """Keep only the newest KEEP_PER_NAME versions of `orig_name` (other names are not touched, the total is unlimited).
+    The newest version that is already safe on Telegram is never dropped, even if newer ones are still uploading.
+    Dropped versions: local files are removed and their Telegram message ids go to info["tg_trash"] (deleted by the sync
+    loop) so the group does not fill up with old copies."""
+    same = [e for e in info["backups"] if (e.get("orig_name") or e["filename"]) == orig_name]
+    if len(same) <= KEEP_PER_NAME:
+        return
+    keep = {id(e) for e in same[-KEEP_PER_NAME:]}
+    newest_safe = next((e for e in reversed(same) if _entry_synced(e)), None)
+    if newest_safe is not None:
+        keep.add(id(newest_safe))
+    drop = [e for e in same if id(e) not in keep]
+    if not drop:
+        return
+    trash = info.setdefault("tg_trash", [])
+    for e in drop:
+        for p in e["parts"]:
+            _safe_unlink(p.get("path"))
+            if TG_DELETE_OLD and p.get("tg_synced") and p.get("tg_msg_id") and p["tg_msg_id"] not in trash:
+                trash.append(int(p["tg_msg_id"]))
+    info["backups"] = [e for e in info["backups"] if not any(e is d for d in drop)]
+
+def pending_trash():
+    """[(token_str, [msg_id, ...])] Telegram messages of replaced backup versions that still have to be deleted."""
+    with _lock:
+        _ensure_loaded()
+        return [(tok, list(info["tg_trash"])) for tok, info in _tokens.items() if info.get("tg_trash")]
+
+def clear_trash(token_str, msg_ids):
+    """Forget msg ids that were deleted from Telegram (or no longer exist)."""
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        done = set(msg_ids)
+        info["tg_trash"] = [m for m in info.get("tg_trash", []) if m not in done]
+        if not info["tg_trash"]:
+            info.pop("tg_trash", None)
+        _persist(token_str)
+
+def add_trash(token_str, msg_ids):
+    """A part was uploaded to Telegram but its backup version had already been replaced meanwhile."""
+    if not TG_DELETE_OLD:
+        return
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        trash = info.setdefault("tg_trash", [])
+        trash.extend(int(m) for m in msg_ids if int(m) not in trash)
+        _persist(token_str)
+
 def record_backup(token_str, filename, size, parts, sha256="", md5="", orig_name=None, topic_id=0):
     """Append a finished backup. parts = [{"name","size","path"}, ...] (already on local disk)."""
     with _lock:
@@ -348,10 +409,7 @@ def record_backup(token_str, filename, size, parts, sha256="", md5="", orig_name
                  "parts": [{"name": p["name"], "size": int(p["size"]), "path": p["path"],
                             "tg_msg_id": 0, "tg_synced": False} for p in parts]}
         info["backups"].append(entry)
-        while len(info["backups"]) > KEEP_PER_TOKEN:
-            old = info["backups"].pop(0)
-            for p in old["parts"]:
-                _safe_unlink(p.get("path"))             # Telegram copy (if any) is kept
+        _prune_name(info, entry["orig_name"])
         if topic_id:
             info["topic_id"] = topic_id
         _persist(token_str)
@@ -376,6 +434,9 @@ def get_backup(token_str, filename=None):
         _ensure_loaded()
         info = _tokens.get(token_str)
         e = _entry(info, filename) if info else None
+        if e is None and info and filename:               # `tgbak restore hermes-state.tar.gz` -> newest version of that name
+            same = [x for x in info["backups"] if (x.get("orig_name") or x["filename"]) == filename]
+            e = same[-1] if same else None
         return _entry_view(e) if e else None
 
 def mark_part_synced(token_str, filename, part_name, msg_id, topic_id=0):
