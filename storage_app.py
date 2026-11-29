@@ -1,3 +1,4 @@
+import token_manager
 """
 Telegram Backup Browser — storage_app.py  (merged build: runs inside the same process/bot as Worker Hub, see app.py)
 Browse files backed up to Telegram groups (forum topics = folders) from any browser.
@@ -4038,31 +4039,18 @@ def _resolve_backup_gid():
 def _bk_auth():
     """None if the bearer token is valid, else an error response."""
     h = request.headers.get("Authorization", "")
-    tok = h[7:].strip() if h.startswith("Bearer ") else request.args.get("token", "").strip()
-    
-    # Check master env token
+    tok = h[7:].strip() if h.startswith("Bearer ") else ""
+    if tok and token_manager.get_token(tok):
+        return None
     tok_env = os.environ.get("BACKUP_TOKEN", "").strip() or BACKUP_TOKEN
-    if len(tok_env) >= 16 and tok:
-        a = hashlib.sha256(tok.encode()).digest()
-        b = hashlib.sha256(tok_env.encode()).digest()
-        if hmac.compare_digest(a, b):
-            g.user_token = {"token": tok, "name": "master_admin", "max_limit_bytes": BACKUP_MAX_MB * 1024 * 1024}
-            return None
-            
-    # Check multi-token database
-    try:
-        import token_backup_manager as tbm
-        user_tok = tbm.get_token_by_str(tok)
-        if user_tok:
-            g.user_token = user_tok
-            return None
-    except Exception as e:
-        print(f"[bk_auth] token check error: {e}", flush=True)
-
     if len(tok_env) < 16:
         return jsonify({"ok": False, "msg": "backup API disabled (set BACKUP_TOKEN)"}), 503
-    time.sleep(1.0)
-    return jsonify({"ok": False, "msg": "unauthorized"}), 401
+    a = hashlib.sha256(tok.encode()).digest()
+    b = hashlib.sha256(tok_env.encode()).digest()
+    if not hmac.compare_digest(a, b):
+        time.sleep(1.5)                       # slow down guessing
+        return jsonify({"ok": False, "msg": "unauthorized"}), 401
+    return None
 
 def _bk_rows(gid, name):
     """Backups of <name>, newest first."""
@@ -4624,24 +4612,17 @@ def hapi_backup_put(name):
         return bad
     if not _BK_NAME.match(name):
         return jsonify({"ok": False, "msg": "bad name (A-Z a-z 0-9 _ . -, max 120)"}), 400
-        
-    import token_backup_manager as tbm
-    utok = getattr(g, "user_token", None)
-    max_limit_bytes = utok.get("max_limit_bytes") if (utok and "max_limit_bytes" in utok) else (2048 * 1024 * 1024)
-    
     try:
         length = int(request.headers.get("Content-Length", "0"))
     except ValueError:
         length = 0
     if length <= 0:
         return jsonify({"ok": False, "msg": "Content-Length required"}), 411
-    if length > max_limit_bytes:
-        limit_gb = max_limit_bytes / 1073741824
-        return jsonify({"ok": False, "msg": f"File size exceeds max allowed limit ({limit_gb:.2f} GB)"}), 413
-        
+    if length > BACKUP_MAX_MB * 1024 * 1024:
+        return jsonify({"ok": False, "msg": f"too large (max {BACKUP_MAX_MB} MB)"}), 413
     gid = _resolve_backup_gid()
     tmp = os.path.join(TMP_DIR, f"up_{secrets.token_hex(6)}")
-    inp, left = request.environ["wsgi.input"], length
+    inp, left = request.environ["wsgi.input"], length     # MAX_CONTENT_LENGTH (1 MB) only guards normal requests
     try:
         with open(tmp, "wb") as f:
             while left > 0:
@@ -4651,7 +4632,6 @@ def hapi_backup_put(name):
                 f.write(chunk); left -= len(chunk)
         if left > 0:
             return jsonify({"ok": False, "msg": "upload incomplete"}), 400
-            
         with open(tmp, "rb") as f:
             magic = f.read(4)
         req_ext = (request.args.get("ext") or request.headers.get("X-Backup-Ext") or "").strip(".").lower()
@@ -4661,30 +4641,17 @@ def hapi_backup_put(name):
             ext, mime = "zip", "application/zip"
         else:
             ext, mime = (req_ext if req_ext in ("bin", "zip", "tar.gz", "7z") else "bin"), "application/octet-stream"
-            
         clean_base = re.sub(r"\.(?:zip|tar\.gz|bin)$", "", name, flags=re.I)
         fname = f"{clean_base}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.{ext}"
         _LIVE_BK_STATUS.update(state="uploading", detail=f"Uploading {fname} ({length // 1048576} MB) to Telegram…", ts=time.time())
-        
         with _backup_lock:
             tid = _bk_topic(gid)
             async def _up():
-                kw = dict(file_name=fname, force_document=True, caption=f"💾 Backup ({clean_base}): {fname} ({fmt_size(length)})")
+                kw = dict(file_name=fname, force_document=True, caption=f"💾 PC Backup: {fname} ({fmt_size(length)})")
                 if tid and tid > 1:
                     kw["message_thread_id"] = tid
-                # FloodWait retry mechanism
-                for attempt in range(3):
-                    try:
-                        m = await _tg_client.send_document(gid, tmp, **kw)
-                        return m.id
-                    except Exception as e:
-                        if "FloodWait" in type(e).__name__ or "FLOOD_WAIT" in str(e):
-                            wsec = getattr(e, "value", 10) or 10
-                            print(f"[backup] Telegram FloodWait retry in {wsec}s...", flush=True)
-                            await asyncio.sleep(wsec + 1)
-                        else:
-                            raise
-                            
+                m = await _tg_client.send_document(gid, tmp, **kw)
+                return m.id
             mid = tg(_up(), timeout=900)
             trow = db_one("SELECT path FROM topics WHERE group_id=? AND topic_id=?", (gid, tid))
             folder_path = trow["path"] if trow else BACKUP_TOPIC
@@ -4692,7 +4659,7 @@ def hapi_backup_put(name):
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (gid, mid, tid, folder_path, fname, length, mime))
             old = [r["msg_id"] for r in _bk_rows(gid, clean_base)[BACKUP_KEEP:]]
-            if old:
+            if old:                                           # keep only the newest BACKUP_KEEP
                 try:
                     tg(_tg_client.delete_messages(gid, old), timeout=60)
                     for i in old:
@@ -4702,17 +4669,10 @@ def hapi_backup_put(name):
             _recount(gid, [tid]); _changed(gid)
             global _snapshot_dirty
             _snapshot_dirty = True
-            
         _LIVE_BK_STATUS.update(state="stored", detail=f"Latest backup saved: {fname} ({fmt_size(length)})", last_file=fname, last_msg_id=mid, ts=time.time())
-        _notify_owner_bk(f"💾 Backup सेव्ह झाला!\n📄 {fname} ({fmt_size(length)})\n📁 Folder: {folder_path}")
+        _notify_owner_bk(f"💾 PC Backup सेव्ह झाला!\n📄 {fname} ({fmt_size(length)})\n📁 Folder: {folder_path}")
         print(f"[backup] stored {fname} ({length} bytes) msg={mid}", flush=True)
-        
-        # Fast delivery local server disk cache store + 13GB disk check trigger
-        tbm.store_in_cache(clean_base, fname, tmp, tg_msg_id=mid)
-        tbm.update_last_backup(utok["name"] if (utok and "name" in utok) else clean_base)
-        tbm.clean_disk_cache_if_needed(threshold_gb=13.0)
-        
-        return jsonify({"ok": True, "file": fname, "folder": folder_path, "size": length, "msg_id": mid, "cached_locally": True})
+        return jsonify({"ok": True, "file": fname, "folder": folder_path, "size": length, "msg_id": mid})
     except Exception as e:
         print(f"[backup] upload failed: {e}", flush=True)
         return jsonify({"ok": False, "msg": f"{type(e).__name__}: {e}"}), 500
@@ -4727,25 +4687,18 @@ def hapi_backup_get(name):
         return bad
     if not _BK_NAME.match(name):
         return jsonify({"ok": False, "msg": "bad name"}), 400
-        
-    clean_base = re.sub(r"\.(?:zip|tar\.gz|bin)$", "", name, flags=re.I)
-    import token_backup_manager as tbm
-    from flask import send_file
-    
-    # 1. Fast delivery: Check 24-hour local server disk cache
-    cached_path, is_valid = tbm.get_cached_file(clean_base)
-    if is_valid and cached_path and os.path.exists(cached_path):
-        print(f"[backup] Fast delivery from 24h local disk cache for '{clean_base}' ({os.path.getsize(cached_path)} bytes)", flush=True)
-        fname = os.path.basename(cached_path)
-        return send_file(cached_path, mimetype="application/octet-stream", as_attachment=True, download_name=fname, max_age=0)
-        
-    # 2. Fetch from Telegram group if not in local disk cache
-    rows = _bk_rows(BACKUP_GID, clean_base)
+    if not _index_status.get("last_run"):          # never answer "none" while the index is still loading
+        return jsonify({"ok": False, "msg": "index not ready yet — retry later"}), 503
+    rows = _bk_rows(BACKUP_GID, name)
     if not rows:
-        return jsonify({"ok": False, "msg": "no backup found"}), 404
+        return jsonify({"ok": False, "msg": "no backup yet"}), 404
     r = rows[0]
-    
-    tmp = os.path.join(TMP_DIR, f"dl_{secrets.token_hex(6)}")
+    from flask import send_file
+    path = cache_fill(BACKUP_GID, r["msg_id"], r["size"])
+    if path:
+        return send_file(path, mimetype="application/gzip", as_attachment=True,
+                         download_name=r["filename"], max_age=0)
+    tmp = os.path.join(TMP_DIR, f"bk_{secrets.token_hex(6)}")
     async def _dl():
         cl, msg = await _resolve_msg(BACKUP_GID, r["msg_id"])
         return bool(msg) and bool(await cl.download_media(msg, file_name=tmp))
@@ -4755,12 +4708,20 @@ def hapi_backup_get(name):
         return jsonify({"ok": False, "msg": str(e)}), 500
     if not ok or not os.path.exists(tmp):
         return jsonify({"ok": False, "msg": "backup message not readable"}), 502
-        
-    # Store fetched backup in local cache for next 24 hours & clean disk if > 13GB
-    cached_target = tbm.store_in_cache(clean_base, r["filename"], tmp, tg_msg_id=r["msg_id"])
-    tbm.clean_disk_cache_if_needed(threshold_gb=13.0)
-    
-    return send_file(cached_target, mimetype="application/octet-stream", as_attachment=True, download_name=r["filename"], max_age=0)
+    def _gen():
+        try:
+            with open(tmp, "rb") as f:
+                while True:
+                    c = f.read(65536)
+                    if not c:
+                        break
+                    yield c
+        finally:
+            try: os.unlink(tmp)
+            except OSError: pass
+    return Response(stream_with_context(_gen()), headers={
+        "Content-Type": "application/gzip", "Content-Length": str(os.path.getsize(tmp)),
+        "Content-Disposition": _content_disposition("attachment", r["filename"])})
 
 @app.route("/hapi/backups")
 def hapi_backups():
@@ -5140,14 +5101,173 @@ try:                                  # "Machines": PC-style file manager for ev
 except Exception as _e:
     print(f"[machines] disabled: {_e}", flush=True)
 
+
+# ── Rclone-like Token Backup & Restore Routes ────────────────────────────────
+def _extract_request_token(token_str=None):
+    if token_str:
+        return token_str.strip()
+    h = request.headers.get("Authorization", "")
+    if h.startswith("Bearer "):
+        return h[7:].strip()
+    return (request.args.get("token") or request.form.get("token") or "").strip()
+
+@app.route("/hapi/rclone/backup/<token_str>", methods=["POST", "PUT"])
+@app.route("/hapi/rclone/backup", methods=["POST", "PUT"])
+def hapi_rclone_backup(token_str=None):
+    tok_val = _extract_request_token(token_str)
+    tok_info = token_manager.get_token(tok_val)
+    if not tok_info:
+        return jsonify({"ok": False, "msg": "invalid or missing token"}), 401
+    
+    try:
+        length = int(request.headers.get("Content-Length", "0"))
+    except ValueError:
+        length = 0
+        
+    if length <= 0:
+        return jsonify({"ok": False, "msg": "Content-Length required"}), 411
+        
+    limit_bytes = tok_info["limit_mb"] * 1024 * 1024
+    if length > limit_bytes:
+        return jsonify({"ok": False, "msg": f"backup size ({length // 1048576} MB) exceeds token limit of {tok_info['limit_mb']} MB"}), 413
+        
+    tok_dir = os.path.join(token_manager.CACHE_DIR, tok_info["token"])
+    os.makedirs(tok_dir, exist_ok=True)
+    
+    ext = (request.args.get("ext") or request.headers.get("X-Backup-Ext") or "tar.gz").strip(".")
+    fname = f"backup_{tok_info['name']}_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}.{ext}"
+    fpath = os.path.join(tok_dir, fname)
+    
+    inp = request.environ["wsgi.input"]
+    left = length
+    try:
+        with open(fpath, "wb") as f:
+            while left > 0:
+                chunk = inp.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left > 0:
+            try: os.unlink(fpath)
+            except OSError: pass
+            return jsonify({"ok": False, "msg": "upload incomplete"}), 400
+            
+        token_manager.record_backup(tok_info["token"], fname, length, fpath)
+        token_manager.check_and_clean_disk(max_disk_gb=13.0, ttl_seconds=86400)
+        
+        return jsonify({
+            "ok": True,
+            "token_name": tok_info["name"],
+            "filename": fname,
+            "size": length,
+            "msg": f"Backup received successfully ({length // 1048576} MB). Saved to fast server disk & queued for 10-min Telegram sync."
+        })
+    except Exception as e:
+        print(f"[rclone_backup] Upload error for {tok_info['name']}: {e}", flush=True)
+        return jsonify({"ok": False, "msg": str(e)}), 500
+
+@app.route("/hapi/rclone/restore/<token_str>", methods=["GET"])
+@app.route("/hapi/rclone/restore", methods=["GET"])
+def hapi_rclone_restore(token_str=None):
+    tok_val = _extract_request_token(token_str)
+    tok_info = token_manager.get_token(tok_val)
+    if not tok_info:
+        return jsonify({"ok": False, "msg": "invalid or missing token"}), 401
+        
+    lb = tok_info.get("last_backup")
+    if not lb:
+        return jsonify({"ok": False, "msg": "no backup found for this token"}), 404
+        
+    # 1. Fast Local Delivery from Disk Cache (< 1 day old)
+    disk_path = lb.get("disk_path")
+    if disk_path and os.path.exists(disk_path):
+        from flask import send_file
+        print(f"[rclone_restore] Fast local disk delivery for '{tok_info['name']}' ({lb['filename']})", flush=True)
+        return send_file(disk_path, mimetype="application/gzip", as_attachment=True, download_name=lb["filename"])
+        
+    # 2. Telegram Fallback Download if local disk copy was pruned by 13 GB disk guard
+    msg_id = lb.get("tg_msg_id")
+    if not msg_id:
+        return jsonify({"ok": False, "msg": "backup not yet synced to Telegram and no local disk copy available"}), 404
+        
+    gid = _resolve_backup_gid()
+    tok_dir = os.path.join(token_manager.CACHE_DIR, tok_info["token"])
+    os.makedirs(tok_dir, exist_ok=True)
+    restore_path = os.path.join(tok_dir, lb["filename"])
+    
+    async def _dl():
+        cl, msg = await _resolve_msg(gid, msg_id)
+        return bool(msg) and bool(await cl.download_media(msg, file_name=restore_path))
+        
+    try:
+        ok = tg(_dl(), timeout=600)
+        if ok and os.path.exists(restore_path):
+            lb["disk_path"] = restore_path
+            from flask import send_file
+            print(f"[rclone_restore] Fetched from Telegram & cached on disk for '{tok_info['name']}'", flush=True)
+            return send_file(restore_path, mimetype="application/gzip", as_attachment=True, download_name=lb["filename"])
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Failed to fetch backup from Telegram: {e}"}), 500
+        
+    return jsonify({"ok": False, "msg": "restore failed"}), 500
+
+def run_token_sync_loop():
+    """Background thread running every 10 minutes (600s) to upload pending token backups to Telegram without FloodWait."""
+    print("[token_sync] Starting 10-minute Telegram sync worker loop...", flush=True)
+    while True:
+        try:
+            time.sleep(600)
+            if not _tg_ready.is_set():
+                continue
+            
+            tokens = token_manager.list_tokens()
+            for tok_info in tokens:
+                lb = tok_info.get("last_backup")
+                if lb and not lb.get("tg_synced") and lb.get("disk_path") and os.path.exists(lb["disk_path"]):
+                    gid = _resolve_backup_gid()
+                    if not gid:
+                        continue
+                    
+                    t_name = tok_info.get("topic_name") or f"backup-{tok_info['name']}"
+                    tid, _ = _get_or_create_folder_topic(gid, t_name)
+                    
+                    fpath = lb["disk_path"]
+                    fname = lb["filename"]
+                    fsize = lb["size"]
+                    
+                    async def _up():
+                        kw = dict(file_name=fname, force_document=True, caption=f"💾 Token Backup [{tok_info['name']}]: {fname} ({fmt_size(fsize)})")
+                        if tid and tid > 1:
+                            kw["message_thread_id"] = tid
+                        m = await _tg_client.send_document(gid, fpath, **kw)
+                        return m.id
+                    
+                    try:
+                        mid = tg(_up(), timeout=900)
+                        token_manager.mark_tg_synced(tok_info["token"], mid, topic_id=tid)
+                        db_exec("""INSERT OR IGNORE INTO files (group_id, msg_id, topic_id, folder_path, filename, size, mime_type)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                                (gid, mid, tid, t_name, fname, fsize, "application/gzip"))
+                        _recount(gid, [tid])
+                        _changed(gid)
+                        print(f"[token_sync] Synced backup for token '{tok_info['name']}' to Telegram msg_id={mid}", flush=True)
+                    except Exception as e:
+                        print(f"[token_sync] Sync failed for '{tok_info['name']}': {e}", flush=True)
+                    
+                    time.sleep(5)
+        except Exception as e:
+            print(f"[token_sync] Worker error: {e}", flush=True)
+
 def start_background():
+
     """Telegram client + indexer + poller + snapshotter. Idempotent (merged app.py calls it)."""
     global _bg_started
     if _bg_started:
         return
     _bg_started = True
     threads = [(run_telegram, "tg_client"), (run_indexer, "indexer"),
-               (run_poller, "poller"), (run_snapshotter, "snapshotter")]
+               (run_poller, "poller"), (run_snapshotter, "snapshotter"), (run_token_sync_loop, "token_sync")]
     if TERMINAL_ENABLED:
         threads.append((run_term_reaper, "term_reaper"))
     for fn, name in threads:
