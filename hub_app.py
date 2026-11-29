@@ -28,6 +28,7 @@ import os, re, hmac, html, json, time, base64, struct, hashlib, secrets, threadi
 import urllib.request, urllib.parse
 from pathlib import Path
 from flask import Flask, request, Response, abort, jsonify, has_request_context
+import token_backup_manager as tbm
 try:
     import tgweb                                    # Telegram accounts (optional)
 except Exception as _e:                             # pragma: no cover
@@ -267,6 +268,7 @@ def main_kb():
     rows.append([{'text': '🌐 सगळ्यांचा Job URL बदला', 'callback_data': 'ua'}])
     rows.append([{'text': '👤 Telegram Accounts', 'callback_data': 'ta'}])
     rows.append([{'text': '📦 Storage (Backup Browser)', 'callback_data': 'sb'}])
+    rows.append([{'text': '🔑 User Backup Tokens & Limits', 'callback_data': 'bkt:menu'}])
     if re.match(r'^https://', os.environ.get('WEB_URL', '')):
         rows.append([{'text': '📊 सगळ्या Servers चे stats', 'url': os.environ['WEB_URL'].rstrip('/') + '/memory'}])
     rows.append([{'text': '👥 Admins', 'callback_data': 'adm'}])
@@ -274,6 +276,84 @@ def main_kb():
     rows.append([{'text': '➕ नवा PC install', 'callback_data': 'n'},
                  {'text': '🔄 Refresh', 'callback_data': 'm'}])
     return {'inline_keyboard': rows}
+
+def bkt_menu_view():
+    stats = tbm.get_cache_stats()
+    tokens = tbm.list_all_tokens()
+    txt = (
+        f"🔑 <b>Backup Tokens & Rclone Manager</b>\n\n"
+        f"👥 <b>एकूण Active Tokens:</b> {len(tokens)}\n"
+        f"📦 <b>24h Disk Cache Files:</b> {stats['cache_files']} ({stats['cache_gb']:.2f} GB)\n"
+        f"💾 <b>Server Disk Usage:</b> {stats['disk_used_gb']:.2f} GB / {stats['disk_total_gb']:.2f} GB\n"
+        f"⚡ <b>Disk Clean Threshold:</b> &gt; 13.0 GB (आपोआप जुना Cache हटवला जातो)\n\n"
+        f"खालीलपैकी पर्याय निवडा:"
+    )
+    kb = {'inline_keyboard': [
+        [{'text': f"📋 Existing Tokens ({len(tokens)})", 'callback_data': 'bkt:list'}],
+        [{'text': '➕ नवा Token तयार करा', 'callback_data': 'bkt:add'}],
+        [{'text': '⚙️ Limit बदला', 'callback_data': 'bkt:limit_select'}],
+        [{'text': '🧹 Disk Cache Clean करा', 'callback_data': 'bkt:clean'}],
+        [{'text': '⬅️ Back', 'callback_data': 'm'}]
+    ]}
+    return txt, kb
+
+def bkt_list_view():
+    tokens = tbm.list_all_tokens()
+    if not tokens:
+        txt = (
+            "📋 <b>Existing Backup Tokens</b>\n\n"
+            "अजून एकही Token तयार केलेला नाही.\n"
+            "➕ नवा Token दाबून नवीन युजर/प्रोजेक्ट जोडा."
+        )
+        kb = {'inline_keyboard': [
+            [{'text': '➕ नवा Token तयार करा', 'callback_data': 'bkt:add'}],
+            [{'text': '⬅️ Back', 'callback_data': 'bkt:menu'}]
+        ]}
+        return txt, kb
+
+    lines = [f"📋 <b>Existing Backup Tokens ({len(tokens)})</b>", ""]
+    rows = []
+    now = time.time()
+    for t in tokens:
+        name = t["name"]
+        tok_code = t["token"]
+        lim_gb = t["max_limit_bytes"] / 1073741824
+        last_bk = t.get("last_backup_at", 0)
+        ago_str = fmt_dur(now - last_bk) + " पूर्वी" if last_bk > 0 else "कधीच नाही"
+        
+        lines.append(
+            f"👤 <b>{esc(name)}</b>\n"
+            f"🔑 <code>{esc(tok_code)}</code>\n"
+            f"📊 Limit: <b>{lim_gb:.1f} GB</b> · ⏱ बॅकअप: {ago_str}\n"
+        )
+        rows.append([
+            {'text': f"⚙️ Limit ({name})", 'callback_data': f"bkt:lim:{name}"},
+            {'text': f"🗑 Delete ({name})", 'callback_data': f"bkt:del:{name}"}
+        ])
+    rows.append([
+        {'text': '➕ नवा Token तयार करा', 'callback_data': 'bkt:add'},
+        {'text': '⬅️ Back', 'callback_data': 'bkt:menu'}
+    ])
+    return "\n".join(lines), {'inline_keyboard': rows}
+
+def bkt_lim_view(name):
+    t = tbm.get_token_by_name(name)
+    if not t:
+        return None, None
+    curr_gb = t["max_limit_bytes"] / 1073741824
+    txt = (
+        f"⚙️ <b>{esc(name)}</b> साठी नवीन Max Storage Limit निवडा:\n"
+        f"सध्याचे limit: <b>{curr_gb:.1f} GB</b>"
+    )
+    rows = [
+        [{'text': '500 MB', 'callback_data': f"bkt:setlim:{name}:0.5"},
+         {'text': '1 GB', 'callback_data': f"bkt:setlim:{name}:1.0"},
+         {'text': '2 GB (Default)', 'callback_data': f"bkt:setlim:{name}:2.0"}],
+        [{'text': '5 GB', 'callback_data': f"bkt:setlim:{name}:5.0"},
+         {'text': '10 GB', 'callback_data': f"bkt:setlim:{name}:10.0"}],
+        [{'text': '⬅️ Back to Tokens', 'callback_data': 'bkt:list'}]
+    ]
+    return txt, {'inline_keyboard': rows}
 
 def rg_online(rg):
     return time.time() - rg.get('ts', 0) < 60
@@ -473,6 +553,44 @@ def on_callback(cbid, uid, chat, mid, data):
             t, kb = ta_view(); show(chat, mid, t, kb); return
     if kind == 'sb':
         ans(); t, kb = sb_view(); show(chat, mid, t, kb); return
+    if kind == 'bkt':
+        sub = parts[1] if len(parts) > 1 else 'menu'
+        if sub == 'menu':
+            ans(); t, kb = bkt_menu_view(); show(chat, mid, t, kb); return
+        elif sub == 'list':
+            ans(); t, kb = bkt_list_view(); show(chat, mid, t, kb); return
+        elif sub == 'add':
+            PENDING[uid] = ('bkt_add_name', '')
+            ans()
+            tg('sendMessage', chat_id=chat, parse_mode='HTML',
+               text='➕ <b>नवा Backup Token तयार करा</b>\n\nकृपया युजर किंवा बॅकअपचं नाव पाठवा (उदा. <code>akshay_project</code>):\nरद्द करा: /cancel')
+            return
+        elif sub == 'limit_select':
+            ans(); t, kb = bkt_list_view(); show(chat, mid, t, kb); return
+        elif sub == 'lim' and len(parts) > 2:
+            name = parts[2]
+            t, kb = bkt_lim_view(name)
+            if not t:
+                ans('Token सापडला नाही', True); return
+            ans(); show(chat, mid, t, kb); return
+        elif sub == 'setlim' and len(parts) > 3:
+            name, gb_str = parts[2], parts[3]
+            try:
+                gb = float(gb_str)
+                tbm.set_token_limit(name, gb)
+                ans(f"✅ {name} चा Limit {gb:.1f} GB सेट केला!", True)
+            except Exception as e:
+                ans(f"Limit बदलता आला नाही: {e}", True)
+            t, kb = bkt_list_view(); show(chat, mid, t, kb); return
+        elif sub == 'del' and len(parts) > 2:
+            name = parts[2]
+            tbm.delete_token(name)
+            ans(f"🗑 Token '{name}' काढला!", True)
+            t, kb = bkt_list_view(); show(chat, mid, t, kb); return
+        elif sub == 'clean':
+            res = tbm.clean_disk_cache_if_needed(threshold_gb=0.001)
+            ans(f"🧹 Disk Cache Cleaned: {res['cleaned_gb']:.2f} GB freed!", True)
+            t, kb = bkt_menu_view(); show(chat, mid, t, kb); return
     if kind == 'sl':
         if STORAGE is None:
             ans('Storage बंद आहे', True); return
@@ -661,6 +779,33 @@ def on_message(uid, chat, text, mid=None):
         else:
             ok = enqueue(pend[1], 'seturl', url)
             tg('sendMessage', chat_id=chat, text='✅ पाठवलं — result इथे येईल.' if ok else '❌ PC सापडला नाही')
+        return
+    if pend and pend[0] == 'bkt_add_name' and text and not text.startswith('/'):
+        name = text.strip()
+        PENDING.pop(uid, None)
+        try:
+            tok_data = tbm.create_token(name, max_limit_gb=2.0)
+            tok_code = tok_data["token"]
+            name_clean = tok_data["name"]
+            wurl = os.environ.get("WEB_URL", root_url()).rstrip("/")
+            
+            cmd_up = f'curl -X POST -H "Authorization: Bearer {tok_code}" --data-binary @my_backup.zip "{wurl}/hapi/backup/{name_clean}"'
+            cmd_dl = f'curl -H "Authorization: Bearer {tok_code}" "{wurl}/hapi/backup/{name_clean}" -o restored.zip'
+            
+            tg('sendMessage', chat_id=chat, parse_mode='HTML', disable_web_page_preview=True, text=(
+                f"✅ <b>नवा Backup Token तयार झाला!</b>\n\n"
+                f"👤 <b>नाव:</b> <code>{esc(name_clean)}</code>\n"
+                f"🔑 <b>Token:</b> <code>{esc(tok_code)}</code>\n"
+                f"📊 <b>Default Limit:</b> <b>2.0 GB</b>\n\n"
+                f"🚀 <b>कसे वापरावे (Rclone / Curl / API):</b>\n\n"
+                f"• <b>Upload Backup (Every 10 min):</b>\n"
+                f"<code>{esc(cmd_up)}</code>\n\n"
+                f"• <b>Restore Backup (Fast Delivery):</b>\n"
+                f"<code>{esc(cmd_dl)}</code>\n\n"
+                f"📍 सर्व फाइल्स 24 तास सर्वरवर Fast Delivery साठी राहतील, आणि Disk 13GB च्या वर गेल्यास जुना Cache आपोआप Clean होईल."
+            ))
+        except Exception as e:
+            tg('sendMessage', chat_id=chat, text=f"❌ Token तयार करताना त्रुटी आली: {e}")
         return
     show(chat, None, main_text(), main_kb())
 
