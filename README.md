@@ -115,3 +115,19 @@ Secret बनवण्याच्या commands:
 * **`Waiting for N seconds (channels.GetMessages)`** = पहिल्या वेळचं index scan (Telegram flood-limit). Snapshot save झाल्यावर पुढच्या start ला फक्त नवीन files scan होतात (Mongo आवश्यक).
 * 512 MB ओळखलं तर defaults आपोआप: `MAX_ACCOUNTS=3`, `DISK_CACHE_GB=1`. Outbound limit नसल्याने `BW_LIMIT_GB=100000`. सगळे env ने बदलता येतात.
 * Bot → 📦 Storage मध्ये 🧠 RAM वापर दिसतो. 400 MB च्या वर गेला तर `MAX_ACCOUNTS` कमी करा.
+
+## 🔑 Token Backup (rclone-सारखा) — `/newtoken`, `/tokenhelp`, `/tokens`, `/setlimit`, `/revoketoken`
+* Token, limit, backup history, parts आणि Telegram-sync status **MongoDB** (`backup_tokens`, `MONGO_URI`) मध्ये save — redeploy नंतर टिकतात.
+  Mongo नसेल तर फक्त local JSON — bot इशारा देतो. जुना JSON आपोआप Mongo मध्ये migrate होतो.
+* **Client (कोणत्याही server वर):** `curl -fsSL <WEB_URL>/hapi/rclone/client -o /usr/local/bin/tgbak && chmod +x /usr/local/bin/tgbak`
+  → `tgbak init <WEB_URL> <TOKEN>` → `tgbak backup <file|folder|->` · `tgbak list` · `tgbak restore [नाव] [-o path] [--stdout]`.
+  `/newtoken` नंतर bot हेच copy-paste guide token सकट पाठवतो (`/tokenhelp <नाव>` ने परत).
+* **~2 GB पर्यंत:** file जशीच्या तशी एकाच Telegram document म्हणून. **त्यापेक्षा मोठी:** `TOKEN_PART_MB` (default 1990) च्या भागांत (`.p001, .p002…`)
+  तोडून; restore बाइट-टू-बाइट जोडतो → MD5/SHA-256 तेच. Server upload आणि restore दोन्हीवर SHA-256 तपासतो/देतो (`X-Backup-SHA256`).
+  हाताने जोडायचं तर: `cat NAME.p* > NAME`.
+* Upload 32 MB तुकड्यांत, resumable (प्रॉक्सी/timeout वर अवलंबून नाही); restore `Range` support, तुटला तर client पुढे चालू ठेवतो.
+* Raw HTTP: `POST /hapi/rclone/backup/<token>` (Content-Length, ~`MAX_BODY_GB`=4) · `GET /hapi/rclone/list/<token>` · `GET /hapi/rclone/restore/<token>[?file=<नाव>]`.
+* Env: `TOKEN_KEEP` (30 backups/token), `TOKEN_SYNC_SEC` (600), `TOKEN_DISK_GB` (13), `TOKEN_PART_MB` (1990), `MAX_BODY_GB` (4).
+* **Restart-safe restore:** backup Telegram वर पोहोचला की (`tgbak backup` 🔒 दाखवतो) server restart/redeploy/disk-wipe नंतरही restore होतो — तो भाग Telegram मधून server disk वर खेचला जातो आणि त्याच क्षणी user ला stream होतो (disk भरली असेल तर थेट pass-through). Restart नंतर Telegram client सुरू होईपर्यंत `503` + retry, client आपोआप थांबून पुढे चालू ठेवतो.
+* ⚠️ Backup आधी server disk वर येतो, मग Telegram ला जातो — मोठ्या backups साठी server ला तेवढी free disk हवी (नसेल तर server `507` देतो).
+* Token चं *नाव* password म्हणून चालत नाही — फक्त पूर्ण token.

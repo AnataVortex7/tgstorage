@@ -1,312 +1,475 @@
-import os, sys, json, time, secrets, shutil, threading, sqlite3
+"""
+Token Backup Manager (rclone-like backup tokens).
 
-DATA_DIR = os.environ.get("DATA_DIR", "/root/backups")
-os.makedirs(DATA_DIR, exist_ok=True)
+State (tokens, limits, backup history, Telegram sync status) is persisted:
+  1. MongoDB  (MONGO_URI / MONGODB_URI, db MONGO_DB or "tgbackup", collection "backup_tokens") — survives
+     Koyeb/Render restarts and redeploys.
+  2. Local JSON mirror in DATA_DIR (fallback when Mongo is not configured / temporarily down).
+Reads are served from an in-memory cache; every change is written through to Mongo (+ JSON mirror).
+If a Mongo write fails the token is kept in a "dirty" set and retried on the next call.
+The backup *files* live on local disk only as a fast cache; the durable copy is the Telegram message
+(tg_msg_id), so a restore still works after the disk is wiped.
+"""
+import os, json, time, secrets, shutil, threading, copy
 
+def _pick_data_dir():
+    d = os.environ.get("DATA_DIR", "/data")
+    for cand in (d, "/root/backups", "/tmp/backups"):
+        try:
+            os.makedirs(cand, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                return cand
+        except OSError:
+            continue
+    return "/tmp"
+
+DATA_DIR = _pick_data_dir()
 TOKENS_FILE = os.path.join(DATA_DIR, "tokens_db.json")
 CACHE_DIR = os.path.join(DATA_DIR, "cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-_lock = threading.Lock()
-_mongo_client = None
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
 
-def _get_mongo_coll():
-    global _mongo_client
-    mongo_uri = os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI")
-    if not mongo_uri:
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+KEEP_PER_TOKEN = max(1, _env_int("TOKEN_KEEP", 30))     # backups remembered per token
+COLL_NAME = "backup_tokens"
+
+_lock = threading.RLock()
+_tokens = {}                 # token_str -> info (authoritative in-memory copy)
+_loaded = False
+_dirty = set()               # tokens whose Mongo write failed
+_dirty_del = set()           # tokens whose Mongo delete failed
+_mongo_client = None
+_mongo_retry_at = 0.0
+_mongo_synced = False        # True once state has been loaded from / merged with Mongo
+
+
+def _log(msg):
+    print(f"[token_manager] {msg}", flush=True)
+
+# ── Mongo ────────────────────────────────────────────────────────────────
+def _uri():
+    return os.environ.get("MONGO_URI") or os.environ.get("MONGODB_URI") or ""
+
+def _coll():
+    """Collection handle or None (not configured / unreachable; retried every 30 s)."""
+    global _mongo_client, _mongo_retry_at
+    uri = _uri()
+    if not uri or time.time() < _mongo_retry_at:
         return None
     try:
         if _mongo_client is None:
             from pymongo import MongoClient
-            _mongo_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000, socketTimeoutMS=8000, maxPoolSize=5)
-        db_name = os.environ.get("MONGO_DB", "tgbackup")
-        return _mongo_client[db_name]["user_tokens"]
+            _mongo_client = MongoClient(uri, serverSelectionTimeoutMS=6000, socketTimeoutMS=10000, maxPoolSize=4)
+        return _mongo_client[os.environ.get("MONGO_DB", "tgbackup")][COLL_NAME]
     except Exception as e:
-        print(f"[token_manager] MongoDB connection error: {e}", flush=True)
+        _log(f"mongo connect failed: {e}")
+        _mongo_retry_at = time.time() + 30
         return None
 
-def _load_data():
-    data = {"tokens": {}}
+def _mongo_fail(e):
+    global _mongo_retry_at
+    _mongo_retry_at = time.time() + 30
+    _log(f"mongo error: {e}")
 
-    # 1. Primary Cloud Persistence: Load from MongoDB if MONGO_URI is set
-    coll = _get_mongo_coll()
-    if coll is not None:
-        try:
-            mongo_docs = list(coll.find({}))
-            if mongo_docs:
-                for doc in mongo_docs:
-                    tok = doc.get("token")
-                    if tok:
-                        # Convert ObjectId or non-json fields if any
-                        doc.pop("_id", None)
-                        data["tokens"][tok] = doc
-                print(f"[token_manager] Loaded {len(data['tokens'])} tokens from MongoDB Atlas", flush=True)
-                return data
-        except Exception as e:
-            print(f"[token_manager] MongoDB read error: {e}", flush=True)
-
-    # 2. Fallback / Local: Load from JSON file
-    if os.path.exists(TOKENS_FILE):
-        try:
-            with open(TOKENS_FILE, "r") as f:
-                data = json.load(f)
-        except Exception as e:
-            print(f"[token_manager] Load JSON error: {e}", flush=True)
-            data = {"tokens": {}}
-
-    # 3. Fallback / Local SQLite browser.db
+# ── JSON mirror ──────────────────────────────────────────────────────────
+def _read_file():
     try:
-        db_path = os.path.join(DATA_DIR, "browser.db")
-        if os.path.exists(db_path):
-            conn = sqlite3.connect(db_path, timeout=10)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS user_tokens (
-                    token       TEXT PRIMARY KEY,
-                    name        TEXT NOT NULL,
-                    limit_mb    INTEGER DEFAULT 2048,
-                    created_at  REAL NOT NULL,
-                    topic_name  TEXT,
-                    topic_id    INTEGER DEFAULT 0,
-                    last_backup TEXT
-                )
-            """)
-            conn.commit()
-            rows = conn.execute("SELECT token, name, limit_mb, created_at, topic_name, topic_id, last_backup FROM user_tokens").fetchall()
-            for r in rows:
-                tok, name, limit_mb, created_at, topic_name, topic_id, lb_json = r
-                if "tokens" not in data:
-                    data["tokens"] = {}
-                if tok not in data["tokens"]:
-                    lb = json.loads(lb_json) if lb_json else None
-                    data["tokens"][tok] = {
-                        "token": tok,
-                        "name": name,
-                        "limit_mb": limit_mb,
-                        "created_at": created_at,
-                        "topic_name": topic_name,
-                        "topic_id": topic_id,
-                        "last_backup": lb
-                    }
-            conn.close()
-    except Exception as e:
-        print(f"[token_manager] SQLite load error: {e}", flush=True)
+        with open(TOKENS_FILE, "r") as f:
+            d = json.load(f)
+        return d.get("tokens", {}) if isinstance(d, dict) else {}
+    except Exception:
+        return {}
 
-    return data
-
-def _save_data(data):
-    # 1. Save to MongoDB Atlas (Persists across Koyeb / Render ephemeral disk restarts)
-    coll = _get_mongo_coll()
-    if coll is not None:
-        try:
-            for tok, info in data.get("tokens", {}).items():
-                doc = dict(info)
-                coll.update_one({"token": tok}, {"$set": doc}, upsert=True)
-        except Exception as e:
-            print(f"[token_manager] MongoDB save error: {e}", flush=True)
-
-    # 2. Save to JSON file
+def _write_file():
     try:
-        tmp_file = TOKENS_FILE + ".tmp"
-        with open(tmp_file, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp_file, TOKENS_FILE)
+        tmp = TOKENS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"tokens": _tokens}, f, indent=1)
+        os.replace(tmp, TOKENS_FILE)
     except Exception as e:
-        print(f"[token_manager] Save JSON error: {e}", flush=True)
+        _log(f"json save error: {e}")
 
-    # 3. Save to SQLite browser.db
-    try:
-        db_path = os.path.join(DATA_DIR, "browser.db")
-        conn = sqlite3.connect(db_path, timeout=10)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_tokens (
-                token       TEXT PRIMARY KEY,
-                name        TEXT NOT NULL,
-                limit_mb    INTEGER DEFAULT 2048,
-                created_at  REAL NOT NULL,
-                topic_name  TEXT,
-                topic_id    INTEGER DEFAULT 0,
-                last_backup TEXT
-            )
-        """)
-        for tok, info in data.get("tokens", {}).items():
-            lb_json = json.dumps(info.get("last_backup")) if info.get("last_backup") else ""
-            conn.execute("""
-                INSERT INTO user_tokens (token, name, limit_mb, created_at, topic_name, topic_id, last_backup)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(token) DO UPDATE SET
-                    name=excluded.name,
-                    limit_mb=excluded.limit_mb,
-                    created_at=excluded.created_at,
-                    topic_name=excluded.topic_name,
-                    topic_id=excluded.topic_id,
-                    last_backup=excluded.last_backup
-            """, (tok, info.get("name", ""), info.get("limit_mb", 2048), info.get("created_at", 0),
-                  info.get("topic_name", ""), info.get("topic_id", 0), lb_json))
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"[token_manager] Save SQLite error: {e}", flush=True)
+# ── normalisation / migration of old records ─────────────────────────────
+def _norm_entry(e):
+    """Backups are a list of parts (files <= part size are 1 part, uploaded byte-for-byte as they came).
+    Old single-file records are converted."""
+    e = dict(e)
+    if not isinstance(e.get("parts"), list):
+        e["parts"] = [{"name": e.get("filename", ""), "size": e.get("size", 0), "path": e.get("disk_path"),
+                       "tg_msg_id": e.get("tg_msg_id", 0), "tg_synced": bool(e.get("tg_synced")),
+                       **({"tg_lost": True} if e.get("tg_lost") else {})}]
+    for k in ("disk_path", "tg_msg_id", "tg_synced", "tg_lost"):
+        e.pop(k, None)
+    return e
 
-def create_token(name, limit_mb=2048):
-    """Creates a new unique backup token with given size limit in MB (default 2 GB)."""
+def _norm(info):
+    info = dict(info)
+    info.pop("_id", None)
+    bks = info.get("backups")
+    if not isinstance(bks, list):
+        bks = []
+        lb = info.get("last_backup")
+        if lb and lb.get("filename"):
+            bks.append(dict(lb))
+    info["backups"] = [_norm_entry(b) for b in bks]
+    info.pop("last_backup", None)
+    return info
+
+def _entry_view(e):
+    """Entry copy + derived summary fields (tg_synced = every part on Telegram, ...)."""
+    v = copy.deepcopy(e)
+    parts = v["parts"]
+    v["tg_synced"] = bool(parts) and all(p.get("tg_synced") for p in parts)
+    v["tg_lost"] = (not v["tg_synced"]) and any(p.get("tg_lost") for p in parts)
+    v["on_disk"] = bool(parts) and all(p.get("path") and os.path.exists(p["path"]) for p in parts)
+    v["disk_path"] = parts[0].get("path") if parts else None
+    v["tg_msg_id"] = parts[0].get("tg_msg_id", 0) if parts else 0
+    return v
+
+def _view(info):
+    """Copy handed to callers; adds the legacy 'last_backup' key (newest backup)."""
+    v = copy.deepcopy(info)
+    v["backups"] = [_entry_view(e) for e in info["backups"]]
+    v["last_backup"] = v["backups"][-1] if v["backups"] else None
+    return v
+
+# ── load / persist ───────────────────────────────────────────────────────
+def _ensure_loaded():
+    global _loaded, _mongo_synced
     with _lock:
-        data = _load_data()
+        if _loaded and (_mongo_synced or not _uri()):
+            _flush_dirty()
+            return
+        coll = _coll()
+        if not _loaded:
+            for tok, info in _read_file().items():
+                _tokens[tok] = _norm(info)
+            _loaded = True
+        if coll is not None and not _mongo_synced:
+            try:
+                remote = {d["_id"]: _norm(d) for d in coll.find({})}
+                local = dict(_tokens)
+                _tokens.clear()
+                _tokens.update(remote)
+                if not remote:                       # first run with Mongo: migrate the old JSON state
+                    for tok, info in local.items():
+                        _tokens[tok] = info
+                        _dirty.add(tok)
+                else:                                # changes made while Mongo was down win; the rest = Mongo
+                    for tok in list(_dirty):
+                        if tok in local:
+                            _tokens[tok] = local[tok]
+                for tok in _dirty_del:
+                    _tokens.pop(tok, None)
+                _mongo_synced = True
+                _log(f"loaded {len(_tokens)} token(s) from MongoDB")
+                _flush_dirty()
+                _write_file()
+            except Exception as e:
+                _mongo_fail(e)
+        elif coll is None and _uri() and not _mongo_synced:
+            pass   # keep running on the JSON mirror, retry later
+
+def _flush_dirty():
+    if not (_dirty or _dirty_del):
+        return
+    coll = _coll()
+    if coll is None:
+        return
+    try:
+        for tok in list(_dirty):
+            if tok in _tokens:
+                coll.replace_one({"_id": tok}, dict(_tokens[tok]), upsert=True)
+            _dirty.discard(tok)
+        for tok in list(_dirty_del):
+            coll.delete_one({"_id": tok})
+            _dirty_del.discard(tok)
+    except Exception as e:
+        _mongo_fail(e)
+
+def _persist(tok):
+    """Write one token (call with _lock held)."""
+    _dirty.add(tok)
+    _flush_dirty()
+    _write_file()
+
+def _remove(tok):
+    _tokens.pop(tok, None)
+    _dirty.discard(tok)
+    _dirty_del.add(tok)
+    _flush_dirty()
+    _write_file()
+
+def init():
+    """Eager load at startup; returns a short status string."""
+    _ensure_loaded()
+    with _lock:
+        mode = "MongoDB" if _mongo_synced else ("JSON file only (MongoDB unreachable)" if _uri()
+                                                else "JSON file only (MONGO_URI not set — state is lost on redeploy!)")
+        return f"{len(_tokens)} token(s), storage: {mode}"
+
+def storage_mode():
+    return "mongo" if _mongo_synced else "file"
+
+# ── public API ───────────────────────────────────────────────────────────
+def _clean_name(name):
+    return "".join(c for c in (name or "") if c.isalnum() or c in ("_", "-")).strip() or "user"
+
+def _find(token_or_name):
+    """Exact token, else case-insensitive name. ADMIN lookups only — never use for authentication."""
+    if token_or_name in _tokens:
+        return token_or_name
+    low = (token_or_name or "").lower()
+    for tok, info in _tokens.items():
+        if info["name"].lower() == low:
+            return tok
+    return None
+
+def create_token(name, limit_mb=10240):
+    """New unique backup token. Names are unique (case-insensitive); raises ValueError if taken."""
+    with _lock:
+        _ensure_loaded()
+        name_clean = _clean_name(name)
+        if any(i["name"].lower() == name_clean.lower() for i in _tokens.values()):
+            raise ValueError(f"name '{name_clean}' already exists")
         token_str = "bk_tok_" + secrets.token_hex(16)
-        name_clean = "".join(c for c in name if c.isalnum() or c in ("_", "-")).strip() or "user"
-        
-        token_info = {
+        info = {
             "token": token_str,
             "name": name_clean,
-            "limit_mb": int(limit_mb),
+            "limit_mb": max(1, int(limit_mb)),
             "created_at": time.time(),
             "topic_name": f"backup-{name_clean}",
             "topic_id": 0,
-            "last_backup": None
+            "backups": [],
         }
-        data["tokens"][token_str] = token_info
-        _save_data(data)
-        return token_info
+        _tokens[token_str] = info
+        _persist(token_str)
+        return _view(info)
 
 def get_token(token_str):
-    with _lock:
-        data = _load_data()
-        if token_str in data["tokens"]:
-            return data["tokens"][token_str]
-        # Also allow finding by name
-        for tok, info in data["tokens"].items():
-            if info["name"].lower() == token_str.lower():
-                return info
+    """Authentication lookup: EXACT token only (a token *name* must never work as a password)."""
+    if not token_str:
         return None
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        return _view(info) if info else None
+
+def find_token(token_or_name):
+    with _lock:
+        _ensure_loaded()
+        tok = _find(token_or_name)
+        return _view(_tokens[tok]) if tok else None
 
 def set_limit(token_or_name, limit_mb):
     with _lock:
-        data = _load_data()
-        tok_info = None
-        for tok, info in data["tokens"].items():
-            if tok == token_or_name or info["name"].lower() == token_or_name.lower():
-                info["limit_mb"] = int(limit_mb)
-                tok_info = info
-                break
-        if tok_info:
-            _save_data(data)
-        return tok_info
+        _ensure_loaded()
+        tok = _find(token_or_name)
+        if not tok:
+            return None
+        _tokens[tok]["limit_mb"] = max(1, int(limit_mb))
+        _persist(tok)
+        return _view(_tokens[tok])
 
 def list_tokens():
     with _lock:
-        data = _load_data()
-        return list(data["tokens"].values())
+        _ensure_loaded()
+        return [_view(i) for i in _tokens.values()]
 
 def revoke_token(token_or_name):
     with _lock:
-        data = _load_data()
-        to_del = []
-        for tok, info in data["tokens"].items():
-            if tok == token_or_name or info["name"].lower() == token_or_name.lower():
-                to_del.append(tok)
-        
-        coll = _get_mongo_coll()
-        for tok in to_del:
-            del data["tokens"][tok]
-            if coll is not None:
-                try:
-                    coll.delete_one({"token": tok})
-                except Exception as e:
-                    print(f"[token_manager] Mongo revoke error: {e}", flush=True)
-            try:
-                db_path = os.path.join(DATA_DIR, "browser.db")
-                if os.path.exists(db_path):
-                    conn = sqlite3.connect(db_path, timeout=10)
-                    conn.execute("DELETE FROM user_tokens WHERE token=?", (tok,))
-                    conn.commit()
-                    conn.close()
-            except Exception as e:
-                print(f"[token_manager] SQLite revoke error: {e}", flush=True)
-        if to_del:
-            _save_data(data)
-            return True
-        return False
+        _ensure_loaded()
+        tok = _find(token_or_name)
+        if not tok:
+            return False
+        _remove(tok)
+    shutil.rmtree(os.path.join(CACHE_DIR, tok), ignore_errors=True)   # local cache copies
+    return True
 
-def record_backup(token_str, filename, size, disk_path, topic_id=0):
-    with _lock:
-        data = _load_data()
-        if token_str in data["tokens"]:
-            info = data["tokens"][token_str]
-            info["last_backup"] = {
-                "filename": filename,
-                "size": size,
-                "disk_path": disk_path,
-                "timestamp": time.time(),
-                "tg_msg_id": 0,
-                "tg_synced": False
-            }
-            if topic_id:
-                info["topic_id"] = topic_id
-            _save_data(data)
-            return info["last_backup"]
-        return None
+def _safe_unlink(path):
+    try:
+        if path and os.path.commonpath([os.path.abspath(path), CACHE_DIR]) == CACHE_DIR:
+            os.unlink(path)
+    except OSError:
+        pass
 
-def mark_tg_synced(token_str, msg_id, topic_id=0):
+def record_backup(token_str, filename, size, parts, sha256="", md5="", orig_name=None, topic_id=0):
+    """Append a finished backup. parts = [{"name","size","path"}, ...] (already on local disk)."""
     with _lock:
-        data = _load_data()
-        if token_str in data["tokens"]:
-            info = data["tokens"][token_str]
-            if info.get("last_backup"):
-                info["last_backup"]["tg_msg_id"] = msg_id
-                info["last_backup"]["tg_synced"] = True
-                info["last_backup"]["sync_time"] = time.time()
-            if topic_id:
-                info["topic_id"] = topic_id
-            _save_data(data)
-            return True
-        return False
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return None
+        entry = {"filename": filename, "orig_name": orig_name or filename, "size": int(size), "timestamp": time.time(),
+                 "sha256": sha256, "md5": md5,
+                 "parts": [{"name": p["name"], "size": int(p["size"]), "path": p["path"],
+                            "tg_msg_id": 0, "tg_synced": False} for p in parts]}
+        info["backups"].append(entry)
+        while len(info["backups"]) > KEEP_PER_TOKEN:
+            old = info["backups"].pop(0)
+            for p in old["parts"]:
+                _safe_unlink(p.get("path"))             # Telegram copy (if any) is kept
+        if topic_id:
+            info["topic_id"] = topic_id
+        _persist(token_str)
+        return _entry_view(entry)
 
-def check_and_clean_disk(max_disk_gb=13.0, ttl_seconds=86400):
+def _entry(info, filename):
+    if filename is None:
+        return info["backups"][-1] if info["backups"] else None
+    for e in info["backups"]:
+        if e["filename"] == filename:
+            return e
+    return None
+
+def _part(e, part_name):
+    for p in e["parts"]:
+        if p["name"] == part_name:
+            return p
+    return None
+
+def get_backup(token_str, filename=None):
     with _lock:
-        if not os.path.exists(CACHE_DIR):
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        e = _entry(info, filename) if info else None
+        return _entry_view(e) if e else None
+
+def mark_part_synced(token_str, filename, part_name, msg_id, topic_id=0):
+    """Mark ONE part of ONE backup (by name) as uploaded — a newer backup that arrived during a long
+    upload must not be marked with the older message id."""
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        e = _entry(info, filename) if info else None
+        p = _part(e, part_name) if e else None
+        if not p:
+            return False
+        p.update(tg_msg_id=msg_id, tg_synced=True, sync_time=time.time())
+        p.pop("tg_lost", None)
+        if topic_id:
+            info["topic_id"] = topic_id
+        _persist(token_str)
+        return True
+
+def set_disk_path(token_str, filename, part_name, path):
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        e = _entry(info, filename) if info else None
+        p = _part(e, part_name) if e else None
+        if not p:
+            return False
+        p["path"] = path
+        _persist(token_str)
+        return True
+
+def pending_syncs():
+    """[(token_info, backup_entry, part)] parts not yet on Telegram whose local file still exists.
+    Unsynced parts whose file vanished (disk wiped by a restart before the sync ran) are flagged lost."""
+    out, changed = [], set()
+    with _lock:
+        _ensure_loaded()
+        for tok, info in _tokens.items():
+            for e in info["backups"]:
+                for p in e["parts"]:
+                    if p.get("tg_synced") or p.get("tg_lost"):
+                        continue
+                    if p.get("path") and os.path.exists(p["path"]):
+                        out.append((_view(info), _entry_view(e), dict(p)))
+                    else:
+                        p["tg_lost"] = True
+                        p["path"] = None
+                        changed.add(tok)
+                        _log(f"part '{p['name']}' of '{info['name']}' was never synced and its file is gone")
+        for tok in changed:
+            _persist(tok)
+    return out
+
+def check_and_clean_disk(max_disk_gb=None, ttl_seconds=86400):
+    """
+    Guards the local cache directory:
+    1. Files older than ttl_seconds that are synced to Telegram (or orphaned / not tracked) are removed.
+    2. If the cache is above max_disk_gb (env TOKEN_DISK_GB, default 13) it is pruned down to ~77 % of that:
+       synced files first (oldest first), unsynced ones only as a last resort.
+    Telegram references (tg_msg_id) are kept, so a restore can always re-download from Telegram.
+    In-progress uploads (*.part, younger than 6 h) are never touched.
+    """
+    if max_disk_gb is None:
+        max_disk_gb = _env_float("TOKEN_DISK_GB", 13.0)
+    with _lock:
+        _ensure_loaded()
+        if not os.path.isdir(CACHE_DIR):
             return
-        
         now = time.time()
-        data = _load_data()
-        
-        cached_files = []
-        total_bytes = 0
-        
-        for root, _, files in os.walk(CACHE_DIR):
-            for fname in files:
-                fpath = os.path.join(root, fname)
+        owner = {}                                   # path -> (token, part)
+        for tok, info in _tokens.items():
+            for e in info["backups"]:
+                for p in e["parts"]:
+                    if p.get("path"):
+                        owner[p["path"]] = (tok, p)
+        files = []
+        total = 0
+        for root, _, names in os.walk(CACHE_DIR):
+            for fn in names:
+                fp = os.path.join(root, fn)
                 try:
-                    st = os.stat(fpath)
-                    mtime = st.st_mtime
-                    size = st.st_size
-                    total_bytes += size
-                    cached_files.append({"path": fpath, "mtime": mtime, "size": size})
+                    st = os.stat(fp)
                 except OSError:
-                    pass
-        
-        cached_files.sort(key=lambda x: x["mtime"])
-        max_bytes = int(max_disk_gb * 1024 * 1024 * 1024)
-        target_bytes = int(10.0 * 1024 * 1024 * 1024)
-        
-        for item in list(cached_files):
-            fpath = item["path"]
-            age = now - item["mtime"]
-            if age > ttl_seconds or total_bytes > max_bytes:
-                try:
-                    is_synced = False
-                    for tok, info in data["tokens"].items():
-                        lb = info.get("last_backup")
-                        if lb and lb.get("disk_path") == fpath:
-                            if lb.get("tg_synced"):
-                                is_synced = True
-                                lb["disk_path"] = None
-                            break
-                    if is_synced or total_bytes > max_bytes:
-                        os.remove(fpath)
-                        total_bytes -= item["size"]
-                        cached_files.remove(item)
-                except OSError:
-                    pass
-            if total_bytes <= target_bytes:
-                break
-                
-        _save_data(data)
+                    continue
+                total += st.st_size
+                if fn.endswith(".part") and now - st.st_mtime < 6 * 3600:
+                    continue                         # upload in progress — never touch
+                files.append({"path": fp, "mtime": st.st_mtime, "size": st.st_size})
+        files.sort(key=lambda x: x["mtime"])
+        max_bytes = int(max_disk_gb * (1 << 30))
+        target = int(max_bytes * 10 / 13)
+        touched = set()
+
+        def drop(item, mark_lost):
+            nonlocal total
+            try:
+                os.remove(item["path"])
+            except OSError:
+                return False
+            total -= item["size"]
+            ref = owner.get(item["path"])
+            if ref:
+                tok, p = ref
+                p["path"] = None
+                if mark_lost and not p.get("tg_synced"):
+                    p["tg_lost"] = True
+                touched.add(tok)
+            files.remove(item)
+            print(f"[disk_guard] removed {item['path']}", flush=True)
+            return True
+
+        def synced_or_orphan(item):
+            ref = owner.get(item["path"])
+            return ref is None or ref[1].get("tg_synced")
+
+        for item in list(files):                     # pass 1 — TTL
+            if now - item["mtime"] > ttl_seconds and synced_or_orphan(item):
+                drop(item, False)
+        if total > max_bytes:                        # pass 2 — size limit
+            for item in list(files):
+                if total <= target:
+                    break
+                if synced_or_orphan(item):
+                    drop(item, False)
+            for item in list(files):                 # last resort: unsynced
+                if total <= target:
+                    break
+                drop(item, True)
+        for tok in touched:
+            _persist(tok)

@@ -189,7 +189,7 @@ if __name__ == "__main__":
     def_threads = "24" if (0 < _mem <= 768) else "40"
     # High-throughput socket buffer (256 KB send_bytes) with 4 MB overflow (spills to disk above 4 MB to save RAM)
     opts = dict(threads=int(os.environ.get("WEB_THREADS", def_threads)),
-                connection_limit=300, channel_timeout=600, cleanup_interval=30,
+                connection_limit=300, channel_timeout=600, max_request_body_size=int(os.environ.get("MAX_BODY_GB", "4")) << 30, cleanup_interval=30,
                 send_bytes=262144, outbuf_overflow=4194304, ident="web")
     # 1) open the port FIRST — the platform's TCP health check passes immediately,
     #    even if Mongo / Telegram are slow on a small 512 MB instance.

@@ -28,7 +28,7 @@ Environment variables (Render dashboard → Environment):
 import os, re, hmac, html, json, time, base64, struct, hashlib, secrets, threading, collections
 import urllib.request, urllib.parse
 from pathlib import Path
-from flask import Flask, request, Response, abort, jsonify, has_request_context
+from flask import Flask, request, Response, abort, jsonify, has_request_context, session
 try:
     import tgweb                                    # Telegram accounts (optional)
 except Exception as _e:                             # pragma: no cover
@@ -612,13 +612,43 @@ def monitor_cmd(chat, text):
         tg('sendMessage', chat_id=chat, text='\n'.join(lines), parse_mode='HTML', disable_web_page_preview=True)
 
 
+def _send_token_guide(chat, tok_info, new=False):
+    """Token + copy-paste guide: install the tgbak client on any other server, backup, restore."""
+    web_url = os.environ.get("WEB_URL", "").rstrip("/") or "https://YOUR_SERVER"
+    u, t = esc(web_url), tok_info["token"]
+    mongo_ok = token_manager.storage_mode() == "mongo"
+    head = ["🔑 <b>नवीन Backup Token तयार झाला!</b>" if new else "🔑 <b>Backup Token</b>", "",
+            f"👤 <b>Name:</b> <code>{esc(tok_info['name'])}</code>",
+            f"⚡ <b>Max size / backup:</b> <code>{tok_info['limit_mb']} MB</code> ({tok_info['limit_mb']/1024:.1f} GB)",
+            f"🔑 <b>Token:</b> <code>{t}</code>", "",
+            ("💾 <i>Token state MongoDB मध्ये save आहे — redeploy नंतरही टिकतो.</i>" if mongo_ok else
+             "⚠️ <i>MONGO_URI सेट नाही / जोडला जात नाही — token state redeploy नंतर जाऊ शकतो!</i>")]
+    guide = [
+        "📖 <b>कसं वापरायचं (दुसऱ्या कोणत्याही server / PC वर, Python 3 लागतो)</b>", "",
+        "<b>1️⃣ एकदाच install + login</b>",
+        f"<pre>curl -fsSL {u}/hapi/rclone/client -o /usr/local/bin/tgbak &amp;&amp; chmod +x /usr/local/bin/tgbak\ntgbak init {u} {t}</pre>",
+        "<b>2️⃣ Backup</b>",
+        "<pre>tgbak backup /path/to/folder        # folder → tar.gz\ntgbak backup /path/to/file.zip      # file जशीच्या तशी (hash same)\ntar czf - /data | tgbak backup - --name data.tar.gz   # stream</pre>",
+        "<b>3️⃣ यादी</b>", "<pre>tgbak list</pre>",
+        "<b>4️⃣ Restore (SHA-256 आपोआप verify)</b>",
+        "<pre>tgbak restore                       # शेवटचा backup\ntgbak restore NAME -o /restore/dir  # विशिष्ट backup\ntgbak restore --stdout | tar xz -C /   # थेट extract</pre>", "",
+        "ℹ️ <i>• ~2 GB पर्यंतची file Telegram वर जशीच्या तशी एकाच document म्हणून जाते. त्यापेक्षा मोठी आपोआप भागांत (.p001, .p002…) तोडून upload होते आणि restore ला "
+        "बाइट-टू-बाइट जोडून देते — MD5/SHA-256 बदलत नाही.\n• Upload तुटला तर client आपोआप पुढे चालू ठेवतो (resume).\n"
+        "• Client शिवाय: <code>curl -T file.tar.gz -H 'Authorization: Bearer TOKEN' "
+        f"{u}/hapi/rclone/backup</code> (~1 GB पर्यंत) · restore: <code>curl -OJ -H 'Authorization: Bearer TOKEN' {u}/hapi/rclone/restore</code>\n"
+        "• <code>tgbak backup</code> संपल्यावर Telegram वर सुरक्षित होईपर्यंत थांबतो (🔒 दिसलं की server restart झाला तरी restore होतो).\n• Restore: server restart / disk पुसली तरी backup Telegram मधून आपोआप server disk वर घेऊन लगेच stream सुरू होतो (speed थोडी कमी, पण पूर्ण restore होतो).</i>"]
+    tg("sendMessage", chat_id=chat, text="\n".join(head), parse_mode="HTML")
+    tg("sendMessage", chat_id=chat, text="\n".join(guide), parse_mode="HTML", disable_web_page_preview=True)
+
+
 def token_cmd(chat, text):
     """
     Bot Commands for Rclone-like Token Backup Manager:
+    /tokenhelp <name> — show the usage guide again
     /newtoken <name> [limit_mb] — Create a new token (default limit 2 GB = 2048 MB)
     /setlimit <token_or_name> <limit_mb> — Set max limit in MB for a token
     /listtokens or /tokens — List all active tokens, limits, & backup status
-    /revoketoken <token_or_name> — Revoke/delete a token
+    /revoketoken <token_or_name> — Revoke/delete a token (state stored in MongoDB)
     """
     cmd, _, arg = text.partition(" ")
     cmd, arg = cmd.split("@")[0].lower(), arg.strip()
@@ -629,26 +659,14 @@ def token_cmd(chat, text):
             tg("sendMessage", chat_id=chat, text="⚠️ <b>वापर:</b> <code>/newtoken &lt;नाव&gt; [limit_in_mb]</code>\nउदा: <code>/newtoken Akshay_PC 2048</code>", parse_mode="HTML")
             return
         name = parts[0]
-        limit_mb = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 2048
-        tok_info = token_manager.create_token(name, limit_mb=limit_mb)
-        web_url = os.environ.get("WEB_URL", "").rstrip("/")
-        
-        msg = [
-            "🔑 <b>नवीन Backup Token तयार झाला!</b>",
-            "",
-            f"👤 <b>Name:</b> <code>{esc(tok_info['name'])}</code>",
-            f"⚡ <b>Max Limit:</b> <code>{tok_info['limit_mb']} MB</code> ({(tok_info['limit_mb']/1024):.1f} GB)",
-            f"🔑 <b>Token:</b> <code>{tok_info['token']}</code>",
-            "",
-            "📤 <b>Rclone / cURL Backup URL:</b>",
-            f"<code>{esc(web_url)}/hapi/rclone/backup/{tok_info['token']}</code>",
-            "",
-            "📥 <b>Restore URL:</b>",
-            f"<code>{esc(web_url)}/hapi/rclone/restore/{tok_info['token']}</code>",
-            "",
-            "⏱️ <i>टीप: सर्व्हर डिस्कवर १ दिवस (Fast Restore साठी) राहील आणि दर १० मिनिटांनी Telegram वर सुरक्षित अपलोड होईल.</i>"
-        ]
-        tg("sendMessage", chat_id=chat, text="\n".join(msg), parse_mode="HTML")
+        limit_mb = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 10240
+        try:
+            tok_info = token_manager.create_token(name, limit_mb=limit_mb)
+        except ValueError as e:
+            tg("sendMessage", chat_id=chat, text=f"❌ {esc(str(e))} — दुसरं नाव वापरा किंवा <code>/revoketoken</code> करा.", parse_mode="HTML")
+            return
+        _send_token_guide(chat, tok_info, new=True)
+
         
     elif cmd == "/setlimit":
         parts = arg.split(None, 1)
@@ -667,17 +685,30 @@ def token_cmd(chat, text):
         if not tokens:
             tg("sendMessage", chat_id=chat, text="ℹ️ अजुन एकही टोकन तयार केलेला नाही. <code>/newtoken &lt;नाव&gt;</code> वापरून नवीन तयार करा.", parse_mode="HTML")
             return
-        lines = ["🔑 <b>Active Backup Tokens & Status</b>", ""]
+        lines = ["🔑 <b>Active Backup Tokens & Status</b>" + ("" if token_manager.storage_mode() == "mongo" else "  ⚠️ (Mongo नाही)"), ""]
         for t in tokens:
             lb = t.get("last_backup")
             status_str = "एकही बॅकअप नाही"
             if lb:
                 sz_mb = lb["size"] // 1048576
-                synced = "✅ TG Synced" if lb.get("tg_synced") else "⏳ Pending 10-Min Sync"
-                status_str = f"📦 {lb['filename']} ({sz_mb} MB) · {synced}"
+                synced = "✅ TG Synced" if lb.get("tg_synced") else ("❌ file गेली, sync झाला नाही" if lb.get("tg_lost") else "⏳ Sync pending")
+                status_str = f"📦 {esc(lb['filename'])} ({sz_mb} MB) · {synced} · एकूण {len(t['backups'])} backups"
             lines.append(f"• <b>{esc(t['name'])}</b> (Limit: {t['limit_mb']} MB)\n  🔑 <code>{t['token']}</code>\n  {status_str}\n")
-        tg("sendMessage", chat_id=chat, text="\n".join(lines), parse_mode="HTML")
-        
+        buf = ""
+        for ln in lines:                                  # Telegram limit 4096 chars per message
+            if len(buf) + len(ln) > 3800:
+                tg("sendMessage", chat_id=chat, text=buf, parse_mode="HTML"); buf = ""
+            buf += ln + "\n"
+        if buf:
+            tg("sendMessage", chat_id=chat, text=buf, parse_mode="HTML")
+
+    elif cmd in ("/tokenhelp", "/tokenguide"):
+        ti = token_manager.find_token(arg) if arg else None
+        if not ti:
+            tg("sendMessage", chat_id=chat, text="⚠️ <b>वापर:</b> <code>/tokenhelp &lt;token_किंवा_नाव&gt;</code>", parse_mode="HTML")
+            return
+        _send_token_guide(chat, ti)
+
     elif cmd in ("/revoketoken", "/deltoken"):
         if not arg:
             tg("sendMessage", chat_id=chat, text="⚠️ <b>वापर:</b> <code>/revoketoken &lt;token_किंवा_नाव&gt;</code>", parse_mode="HTML")
@@ -689,7 +720,7 @@ def token_cmd(chat, text):
             tg("sendMessage", chat_id=chat, text=f"❌ '{esc(arg)}' सापडला नाही.", parse_mode="HTML")
 
 def on_message(uid, chat, text, mid=None):
-    if text.split(' ', 1)[0].split('@')[0].lower() in ('/token', '/newtoken', '/addtoken', '/setlimit', '/listtokens', '/tokens', '/revoketoken', '/deltoken'):
+    if text.split(' ', 1)[0].split('@')[0].lower() in ('/token', '/newtoken', '/addtoken', '/setlimit', '/listtokens', '/tokens', '/revoketoken', '/deltoken', '/tokenhelp', '/tokenguide'):
         token_cmd(chat, text); return
 
     if text.split(' ', 1)[0].split('@')[0].lower() in ('/servers', '/addserver', '/delserver'):
