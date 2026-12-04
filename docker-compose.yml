@@ -19,10 +19,11 @@ services:
       COLAB_SECRET: "change-me"
       PANEL_PASSWORD: "change-me"
       SECRET_KEY: "CHANGE_THIS_RANDOM_64_CHARS"
-      SESSION_KEY: ""                      # Fernet key for Telegram-account sessions
+      SESSION_KEY: "GENERATE_ME"           # REQUIRED Fernet key: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
+      RG_SECRET: ""                        # ReelGuard APK shared secret (24+ random chars: openssl rand -hex 24). Empty = ReelGuard disabled
       MONGO_URI: ""                        # Atlas URI (MONGODB_URI also works)
       BACKUP_GROUP_ID: "-100XXXXXXXXXX"
-      OWNER_CHAT_ID: "1193564058"
+      OWNER_CHAT_ID: "YOUR_TELEGRAM_USER_ID"
       TAILSCALE_AUTHKEY: ""                # optional: same key as the hermes terminal -> enables the Machines page (/machines)
       MONITOR_SERVERS: ""                  # optional: "Terminal=https://...onrender.com, Hermes=https://...koyeb.app" -> shown at /memory (or use /addserver in the bot)
 volumes:

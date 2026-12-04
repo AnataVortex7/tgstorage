@@ -76,8 +76,10 @@ BOOT = time.time()
 
 PCS = {}                         # pcid -> {name, st, ts, url, ev, cmds, offline}
 RGS = {}                         # rgid -> {name, st, ts, ev, cmds, offline} (ReelGuard Android APKs)
-RG_SECRET = os.environ.get('RG_SECRET') or 'ReelGuard@Akshay1181'
-print(f"[security] RG_SECRET = {'(env set)' if os.environ.get('RG_SECRET') else '(default hardcoded — RG_SECRET env var set करा!)'}", flush=True)
+RG_SECRET = os.environ.get('RG_SECRET', '').strip()
+RG_ENABLED = len(RG_SECRET) >= 24
+print(f"[security] ReelGuard sync: {'ENABLED' if RG_ENABLED else 'DISABLED — set RG_SECRET env var (24+ random chars) to enable'}", flush=True)
+MAX_RGS, MAX_PCS, STALE_SECS = 200, 500, 24 * 3600     # caps + eviction so RGS / PCS can never grow without limit
 TOKENS = {}                      # one-time install tokens
 PENDING = {}                     # admin user id -> ('seturl', pcid|'ALL') | ('rgpass', rgid)
 LOCK = threading.Lock()
@@ -98,18 +100,43 @@ def eq(a, b):
 def esc(s):
     return html.escape(str(s), quote=False)
 
+TRUST_PROXY = int(os.environ.get('TRUST_PROXY', '1') or 0)
+
 def client_ip():
-    return (request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
-            or request.remote_addr or '?')
+    ip = request.remote_addr or '?'
+    if TRUST_PROXY > 0:
+        parts = [p.strip() for p in request.headers.get('X-Forwarded-For', '').split(',') if p.strip()]
+        if len(parts) >= TRUST_PROXY:
+            ip = parts[-TRUST_PROXY]         # right-most = added by our own proxy; a visitor can't fake it
+    return ip
+
+_BAD_LOCK = threading.Lock()
+
+def _bad_gc(now):
+    """Drop expired failure records so BAD can't grow forever (caller holds _BAD_LOCK)."""
+    for k in [k for k, v in BAD.items() if not v or now - v[-1] >= 600]:
+        del BAD[k]
 
 def throttle_check():
     ip, now = client_ip(), time.time()
-    BAD[ip] = [t for t in BAD[ip] if now - t < 600]
-    if len(BAD[ip]) >= 10:
-        abort(404)                           # lockout सुद्धा 404 — काहीच कळू देत नाही
+    with _BAD_LOCK:
+        hits = [t for t in BAD.get(ip, ()) if now - t < 600]
+        if hits:
+            BAD[ip] = hits
+        else:
+            BAD.pop(ip, None)
+        if len(hits) >= 10:
+            abort(404)                       # lockout सुद्धा 404 — काहीच कळू देत नाही
 
 def bad_attempt():
-    BAD[client_ip()].append(time.time())
+    now = time.time()
+    with _BAD_LOCK:
+        if len(BAD) > 2000:
+            _bad_gc(now)
+        if len(BAD) > 20000:                 # hard cap: still under attack -> forget the oldest half
+            for k in sorted(BAD, key=lambda x: BAD[x][-1] if BAD[x] else 0)[:len(BAD) // 2]:
+                del BAD[k]
+        BAD[client_ip()].append(now)
     abort(404)
 
 def root_url():
@@ -1181,7 +1208,7 @@ class Auth:
 AUTH = Auth(make_store())
 
 app.secret_key = hashlib.sha256(
-    f"flask|{os.environ.get('SESSION_KEY') or COLAB_SECRET}|{TG_TOKEN}".encode()).hexdigest()
+    f"flask|{os.environ['SESSION_KEY']}|{TG_TOKEN}".encode()).hexdigest()
 from datetime import timedelta as _td
 app.permanent_session_lifetime = _td(days=30)
 app.config.update(SESSION_COOKIE_NAME='hub_session',           # storage_app uses the default 'session' cookie
@@ -1402,8 +1429,15 @@ def monitor_loop():
             if not online(pc) and not pc['offline']:
                 pc['offline'] = True
                 notify(f"🔴 <b>{esc(pc['name'])}</b> offline झाला")
-        # ── ReelGuard APK offline detection (Bug Fix) ──
+        # ── evict PCs / APKs that have been offline > 24 h (stops RAM growth) ──
         now = time.time()
+        with LOCK:
+            for _d in (PCS, RGS):
+                for _id in [i for i, v in _d.items() if v.get('offline') and now - v.get('ts', 0) > STALE_SECS]:
+                    _d.pop(_id, None)
+                    _SHELL_OUT.pop(_id, None)
+                    _SHELL_SEQ.pop(_id, None)
+        # ── ReelGuard APK offline detection (Bug Fix) ──
         with LOCK:
             for rgid, rg in list(RGS.items()):
                 was_off = rg.get('offline', False)
@@ -1515,6 +1549,8 @@ def api_sync():
     with LOCK:
         pc = PCS.get(pcid)
         new = pc is None
+        if new and len(PCS) >= MAX_PCS:
+            return jsonify(cmds=[]), 429
         if new:
             pc = PCS[pcid] = {'ev': threading.Event(), 'cmds': [], 'offline': False, 'url': '', 'name': name, 'st': {}}
         old_url, was_off = pc['url'], pc['offline']
@@ -1554,11 +1590,16 @@ def api_sync():
 @app.post('/api/reelguard/sync')
 def api_reelguard_sync():
     # throttle_check() इथे नाही — APK दर 20s ला poll करतो, चुकीचा request आला तरी block नको
+    if not RG_ENABLED:
+        abort(404)
     rgid = (request.headers.get('X-RG-Id') or '')[:16]
     key = request.headers.get('X-RG-Key') or ''
     if not re.fullmatch(r'[0-9a-f]{8}', rgid) or not eq(key, RG_SECRET):
-        # bad_attempt() नाही — APK ला lockout होऊ देत नाही, फक्त 403 देतो
-        print(f"[rg-auth] FAILED — rgid={rgid!r} key_ok={eq(key, RG_SECRET)} ip={request.remote_addr}", flush=True)
+        # a wrong key never reaches the legit-APK path; limit guessing per real client IP (key itself is never logged)
+        throttle_check()
+        with _BAD_LOCK:
+            BAD[client_ip()].append(time.time())
+        print(f"[rg-auth] FAILED — rgid={rgid!r} ip={client_ip()}", flush=True)
         return ('unauthorized', 403)
     d = request.get_json(silent=True) or {}
     if not isinstance(d, dict):
@@ -1567,6 +1608,8 @@ def api_reelguard_sync():
     with LOCK:
         rg = RGS.get(rgid)
         new = rg is None
+        if new and len(RGS) >= MAX_RGS:
+            return ('too many devices', 429)
         if new:
             rg = RGS[rgid] = {'ev': threading.Event(), 'cmds': [], 'offline': False, 'name': name, 'st': {}}
         was_off = rg['offline']

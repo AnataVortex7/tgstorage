@@ -2168,24 +2168,48 @@ def new_token():
         TOKENS[t] = time.time() + 120
     return t
 
+_TRUST_PROXY = int(os.environ.get('TRUST_PROXY', '1') or 0)
+
 def _ip():
-    return request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or request.remote_addr or '?'
+    ip = request.remote_addr or '?'
+    if _TRUST_PROXY > 0:
+        parts = [p.strip() for p in request.headers.get('X-Forwarded-For', '').split(',') if p.strip()]
+        if len(parts) >= _TRUST_PROXY:
+            ip = parts[-_TRUST_PROXY]        # right-most = added by our own proxy; can't be forged
+    return ip
+
+def _fails_gc(now):
+    """FAILS is keyed per IP; forget expired records so it can't grow forever."""
+    if len(FAILS) > 2000:
+        for k in [k for k, v in list(FAILS.items()) if not v or now - v[-1] > 600]:
+            FAILS.pop(k, None)
+
+def _dl_key():
+    """HMAC key for download / re-login tokens: derived (NOT the raw Fernet key) and never empty."""
+    if not SESSION_KEY:
+        return None
+    import hashlib
+    return hashlib.sha256(('tg-dl-token-v2|' + SESSION_KEY).encode()).digest()
 
 def _make_dl_tok(ttl=86400 * 7):
     import hmac, hashlib
+    key = _dl_key()
+    if not key:
+        raise RuntimeError('SESSION_KEY not configured')
     exp = int(time.time() + ttl)
-    sig = hmac.new(SESSION_KEY.encode(), f'dl:{exp}'.encode(), hashlib.sha256).hexdigest()[:32]
+    sig = hmac.new(key, f'dl:{exp}'.encode(), hashlib.sha256).hexdigest()
     return f'{exp}.{sig}'
 
 def _verify_dl_tok(tok):
     import hmac, hashlib
-    if not tok or '.' not in str(tok):
-        return False
+    key = _dl_key()
+    if not key or not tok or '.' not in str(tok) or len(str(tok)) > 200:
+        return False                         # no key configured -> NO token is ever valid
     exp_s, _, sig = str(tok).partition('.')
     if not exp_s.isdigit() or int(exp_s) < time.time():
         return False
-    want = hmac.new(SESSION_KEY.encode(), f'dl:{exp_s}'.encode(), hashlib.sha256).hexdigest()[:32]
-    return secrets.compare_digest(sig, want)
+    want = hmac.new(key, f'dl:{exp_s}'.encode(), hashlib.sha256).hexdigest()
+    return secrets.compare_digest(sig.encode(), want.encode())
 
 def session_ok():
     if bool(session.get('tg_ok')) and time.time() < session.get('tg_exp', 0):
@@ -2433,6 +2457,7 @@ def gate():
 def enter():
     d = request.get_json(silent=True) or {}
     tok, dt_tok, k, now = str(d.get('k', '')).strip(), str(d.get('dt', '')).strip(), _ip(), time.time()
+    _fails_gc(now)
     FAILS[k] = [t for t in FAILS[k] if now - t < 300]
     if len(FAILS[k]) >= 8:
         abort(404)
@@ -3557,6 +3582,7 @@ def api_events():
 
 def _login_guard(kind, limit):
     k, now = f'{kind}:' + _ip(), time.time()
+    _fails_gc(now)
     FAILS[k] = [t for t in FAILS[k] if now - t < 600]
     if len(FAILS[k]) >= limit:
         raise ApiError('खूप प्रयत्न — 10 मिनिटं थांबा', 429)

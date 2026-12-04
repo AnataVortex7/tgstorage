@@ -3493,6 +3493,13 @@ except OSError as _e:
 _cache_mutex = threading.Lock()
 _cache_keylocks = {}                        # key -> Lock (one Telegram fetch per file at a time)
 _cache_stats = {"hits": 0, "misses": 0}
+
+def _keylock(key):
+    """One lock per file; idle locks are dropped once the dict gets big (call with _cache_mutex held)."""
+    if len(_cache_keylocks) > 1000:
+        for k in [k for k, l in list(_cache_keylocks.items()) if not l.locked()]:
+            _cache_keylocks.pop(k, None)
+    return _cache_keylocks.setdefault(key, threading.Lock())
 # Opening a folder can fire off many /stream requests at once (one per visible file). Each one may also
 # kick off a background cache_fill_bg() download. Without a cap, a big folder can start dozens of these
 # in parallel, flood-waiting the single Telegram connection and starving waitress's worker threads (which
@@ -3560,7 +3567,7 @@ def cache_fill(gid, msg_id, size, timeout=3600):
         return None
     key = (gid, msg_id)
     with _cache_mutex:
-        lk = _cache_keylocks.setdefault(key, threading.Lock())
+        lk = _keylock(key)
     with lk:
         hit = cache_get(gid, msg_id, size)
         if hit:
@@ -3597,7 +3604,7 @@ def cache_fill_bg(gid, msg_id, size):
     if not CACHE_ENABLED or not size or (CACHE_MAX_FILE > 0 and size > CACHE_MAX_FILE) or cache_get(gid, msg_id, size):
         return
     with _cache_mutex:
-        lk = _cache_keylocks.setdefault((gid, msg_id), threading.Lock())
+        lk = _keylock((gid, msg_id))
     if lk.locked():
         return
     if not _bg_fill_sem.acquire(blocking=False):
@@ -4813,10 +4820,16 @@ TERM_MAX_FAIL, TERM_FAIL_WINDOW, TERM_LOCK_SECS = 5, 600, 600
 
 def _term_blocked(ip):
     hits = [t for t in _term_fails.get(ip, []) if time.time() - t < TERM_FAIL_WINDOW]
-    _term_fails[ip] = hits
+    if hits:
+        _term_fails[ip] = hits
+    else:
+        _term_fails.pop(ip, None)            # no empty records left behind (RAM)
     return len(hits) >= TERM_MAX_FAIL and time.time() - hits[-TERM_MAX_FAIL] < TERM_LOCK_SECS
 
 def _term_record_fail(ip):
+    if len(_term_fails) > 2000:              # hard cap: forget expired records
+        for k in [k for k, v in list(_term_fails.items()) if not v or time.time() - v[-1] > TERM_FAIL_WINDOW]:
+            _term_fails.pop(k, None)
     _term_fails.setdefault(ip, []).append(time.time())
 _term = {"proc": None, "fd": None, "pid": 0, "buf": bytearray(), "off": 0, "last": 0, "opened_by": ""}
 _term_lock = threading.Lock()
@@ -4900,6 +4913,11 @@ def run_term_reaper():
         if _term_alive() and time.time() - _term["last"] > TERM_IDLE:
             print("[term] idle timeout — closing shell", flush=True)
             _term_close()
+        for _uid in [u for u, s in list(_login_state.items()) if time.time() - s.get("ts", 0) > LOGIN_TTL]:
+            try:
+                tg(_login_cleanup(_uid), timeout=15)      # disconnect the abandoned client, free its RAM
+            except Exception:
+                _login_state.pop(_uid, None)
 
 TERM_HTML = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">

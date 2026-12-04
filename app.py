@@ -70,6 +70,25 @@ if _missing:
     print("[config] Missing required environment variables: " + ", ".join(_missing), flush=True)
     sys.exit(1)
 
+# ── Security: SESSION_KEY must be a real Fernet key (also protects the Hub cookie + download tokens) ──
+def _fernet_ok(k):
+    try:
+        from cryptography.fernet import Fernet
+        Fernet(k.encode())
+        return True
+    except Exception:
+        return False
+
+
+if not _fernet_ok(os.environ.get("SESSION_KEY", "").strip()):
+    print("[security] SESSION_KEY missing / invalid — refusing to start. Generate one with: "
+          "python -c \"from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())\"", flush=True)
+    sys.exit(1)
+for _k in ("COLAB_SECRET", "PANEL_PASSWORD"):
+    if os.environ.get(_k, "").strip().lower() in ("change-me", "changeme", "password", "secret"):
+        print(f"[security] {_k} is still the example value — refusing to start. Set a long random value.", flush=True)
+        sys.exit(1)
+
 import monitor                         # /memory: live stats of this + all other servers (stdlib only, works while booting)
 
 storage_app = hub_app = None
