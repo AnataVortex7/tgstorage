@@ -761,16 +761,21 @@ function dlText(st,x){
 }
 function fileCard(m,x,file){
  const k=dlKey(m),st=S.dls[k]||{state:'none'};
+ const fk=fileKind(x),playable=(fk==='video'||fk==='audio');
  const icon=h('button',{class:'fi',title:st.state==='downloading'?'Cancel server download':'Fast Download to Browser',text:st.state==='cached'?'✔':(st.state==='downloading'?'✕':'⬇'),on:{click(e){e.stopPropagation();if(st.state==='downloading')cancelDl(m);else downloadMsg(m)}}});
- return h('div',{class:'file',title:'Click to view / open on server','data-dl':k,on:{click(){openFile(m)}}},
-  icon,
+ // Video / audio sent as a FILE: left button = ▶ Play (opens in-app player), right button = ⬇ Download. Tapping the card also plays.
+ const play=playable?h('button',{class:'fpl',title:'Play',style:'width:46px;height:46px;border-radius:50%;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;display:flex;align-items:center;justify-content:center;font-size:20px;flex:none;box-shadow:0 2px 6px rgba(36,129,204,.3)',text:'▶',on:{click(e){e.stopPropagation();openFile(m)}}}):null;
+ if(playable)icon.style.cssText='width:38px;height:38px;font-size:17px';
+ return h('div',{class:'file',title:playable?'Click to play':'Click to view / open on server','data-dl':k,on:{click(){openFile(m)}}},
+  playable?play:icon,
   h('div',{style:'min-width:0;flex:1'},
    h('b',{text:x.name||'File'}),
    h('span',{class:'mut dlp',style:'font-size:12.5px;display:block',text:dlText(st,x)}),
    h('div',{class:'dlb',style:'height:4px;background:var(--bd);border-radius:2px;margin-top:4px;overflow:hidden;display:'+(st.state==='downloading'?'block':'none')},
     h('i',{style:'display:block;height:100%;background:var(--acc);transition:width .25s;width:'+pctOf(st)+'%'})
    )
-  )
+  ),
+  playable?icon:null
  );
 }
 function setDl(k,st){
@@ -1390,8 +1395,8 @@ function finishUpload(U,msg){if(U.state==='done')return;U.state='done';if(msg&&U
 /* ---------- in-app file viewer + fast server-to-browser download ---------- */
 function fileKind(x){const m=(x.mime||'').toLowerCase(),n=(x.name||'').toLowerCase();
  if(x.kind==='photo'||m.startsWith('image/'))return 'image';
- if(x.kind==='video'||x.kind==='gif'||x.kind==='videonote'||m.startsWith('video/')||/\.(mp4|webm|mkv|mov|m4v)$/.test(n))return 'video';
- if(x.kind==='voice'||x.kind==='audio'||m.startsWith('audio/')||/\.(mp3|m4a|ogg|wav|flac|aac)$/.test(n))return 'audio';
+ if(x.kind==='video'||x.kind==='gif'||x.kind==='videonote'||m.startsWith('video/')||/\.(mp4|webm|mkv|mov|m4v|avi|3gp|3g2|flv|wmv|ogv|mpe?g|m2?ts)$/.test(n))return 'video';
+ if(x.kind==='voice'||x.kind==='audio'||m.startsWith('audio/')||/\.(mp3|m4a|ogg|oga|opus|wav|flac|aac|weba)$/.test(n))return 'audio';
  if(m==='application/pdf'||n.endsWith('.pdf'))return 'pdf';
  if(m.startsWith('text/')||m==='application/json'||/\.(txt|md|json|csv|log|py|js|ts|html?|css|xml|ya?ml|ini|conf|sh|sql|c|cpp|h|java|go|rs|php|rb|toml)$/.test(n))return 'text';
  return 'other'}

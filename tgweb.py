@@ -3117,14 +3117,29 @@ def parse_range(h, size):
 TEXT_EXT = {'.txt', '.md', '.json', '.csv', '.log', '.py', '.js', '.ts', '.css', '.xml', '.yml', '.yaml', '.ini', '.conf',
             '.sh', '.sql', '.c', '.cpp', '.h', '.java', '.go', '.rs', '.php', '.rb', '.html', '.htm', '.env', '.toml'}
 
+# Video / audio containers that browsers can play inline even when Telegram's mime is missing/odd
+# (e.g. application/octet-stream, video/x-matroska, video/quicktime). Value = Content-Type we serve.
+VIDEO_EXT = {'.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/mp4', '.3gp': 'video/mp4', '.3g2': 'video/mp4',
+             '.webm': 'video/webm', '.mkv': 'video/webm', '.ogv': 'video/ogg', '.avi': 'video/mp4',
+             '.mpg': 'video/mpeg', '.mpeg': 'video/mpeg', '.ts': 'video/mp2t', '.m2ts': 'video/mp2t',
+             '.flv': 'video/mp4', '.wmv': 'video/mp4'}
+AUDIO_EXT = {'.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.oga': 'audio/ogg',
+             '.opus': 'audio/ogg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.weba': 'audio/webm'}
+
 def view_mime(info):
     """Content-Type that may be shown inline in the browser (None = download only)."""
     m, name = (info.get('mime') or '').lower(), (info.get('name') or '').lower()
+    ext = os.path.splitext(name)[1]
     if m in INLINE_OK:
         return m
+    # Any video/audio must PLAY in the browser (never force-download), whatever mime Telegram reported.
+    if ext in VIDEO_EXT or m.startswith('video/'):
+        return VIDEO_EXT.get(ext) or ('video/mp4' if m in ('', 'application/octet-stream') or m.startswith('video/') else m)
+    if ext in AUDIO_EXT or m.startswith('audio/'):
+        return AUDIO_EXT.get(ext) or ('audio/mpeg' if m in ('', 'application/octet-stream') else m)
     if m == 'application/pdf' or name.endswith('.pdf'):
         return 'application/pdf'
-    if m.startswith('text/') or m in ('application/json', 'application/xml') or os.path.splitext(name)[1] in TEXT_EXT:
+    if m.startswith('text/') or m in ('application/json', 'application/xml') or ext in TEXT_EXT:
         return 'text/plain'
     return None
 
@@ -3140,7 +3155,10 @@ def _file_headers(info, mid, start, end, size, partial):
          'Last-Modified': 'Wed, 01 Jan 2025 00:00:00 GMT',
          'Content-Disposition': f"{disp}; filename*=UTF-8''{fname}",
          'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=3600', 'X-BW-Counted': '1'}
-    if mime != 'application/pdf' or disp == 'attachment':
+    # NOTE: a strict CSP (default-src 'none') blocks the browser's own video/audio player when the link is
+    # opened directly in a tab, so media (which can't run scripts anyway; nosniff is set) is served without it.
+    is_media = mime.startswith(('video/', 'audio/'))
+    if (mime != 'application/pdf' and not (is_media and disp == 'inline')) or disp == 'attachment':
         h['Content-Security-Policy'] = "default-src 'none'; sandbox"
     if partial:
         h['Content-Range'] = f'bytes {start}-{end}/{size}'
