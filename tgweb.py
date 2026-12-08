@@ -375,6 +375,28 @@ def _cpath(key):
 def _mpath(key):
     return os.path.join(CACHE_DIR, key + '.meta')
 
+# A file somebody is watching / downloading right now must NOT be auto-cleared (TTL / LRU).
+# The TTL therefore counts from the LAST USE, not from the moment the cache copy was made.
+_LAST_USE = {}
+_READERS = collections.Counter()
+_READERS_LOCK = threading.Lock()
+BUSY_GRACE = 1800            # seconds a file stays protected after its last byte was served (paused video etc.)
+
+def _reader_enter(key):
+    with _READERS_LOCK:
+        _READERS[key] += 1
+    _LAST_USE[key] = time.time()
+
+def _reader_exit(key):
+    with _READERS_LOCK:
+        _READERS[key] -= 1
+        if _READERS[key] <= 0:
+            _READERS.pop(key, None)
+    _LAST_USE[key] = time.time()
+
+def _is_busy(key):
+    return _READERS.get(key, 0) > 0 or (time.time() - _LAST_USE.get(key, 0.0)) < BUSY_GRACE
+
 def _save_cmeta(key, meta):
     with CACHE_META_LOCK:
         CACHE_META[key] = meta
@@ -456,6 +478,9 @@ def cache_evict(need=0):
     # 1) Remove any files that have exceeded the fixed auto-clear TTL
     remaining = []
     for ctime, s, p, key in sorted(done):
+        if _is_busy(key):
+            remaining.append((ctime, s, p, key))
+            continue
         if ttl > 0 and now - ctime >= ttl:
             _remove_cached(key)
             total = max(0, total - s)
@@ -464,6 +489,8 @@ def cache_evict(need=0):
     # 2) If more room is needed, evict oldest files
     free_min = 180 * MB
     for ctime, s, p, key in remaining:
+        if _is_busy(key):
+            continue
         try:
             free_disk = shutil.disk_usage(CACHE_DIR).free
         except Exception:
@@ -1669,6 +1696,14 @@ class Manager:
             )
 
         fd = None
+        inflight = [0]                      # disk writes still running in the thread pool
+
+        async def _drain():                 # never close fd while a pwrite is still in flight (fd could be reused!)
+            for _ in range(500):
+                if inflight[0] <= 0:
+                    return
+                await asyncio.sleep(0.02)
+
         try:
             cl = self._cl(j['acc'])
             m = await cl.get_messages(j['chat'], ids=j['id'])
@@ -1684,17 +1719,11 @@ class Manager:
 
             os.makedirs(CACHE_DIR, exist_ok=True)
             total_chunks = (size + REQ - 1) // REQ
+            # NOTE: chunks are written out-of-order by parallel workers, so a leftover .part is SPARSE
+            # (its size = highest offset written, with holes of zeros before it). Resuming from its size
+            # produced files that start fine and are corrupt afterwards. Always start from a clean file.
             resume_off = 0
-            if os.path.exists(part):
-                try:
-                    existing_sz = os.path.getsize(part)
-                    if 0 < existing_sz < size:
-                        resume_off = existing_sz - (existing_sz % REQ)
-                except OSError:
-                    resume_off = 0
-
-            flags = os.O_CREAT | os.O_RDWR
-            fd = os.open(part, flags, 0o644)
+            fd = os.open(part, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
             start_chunk = resume_off // REQ
             done_chunks = set(range(start_chunk))
             contig_chunk = start_chunk
@@ -1739,6 +1768,12 @@ class Manager:
                     last_ev[0] = now
                     ev('downloading')
 
+            def _write_async(data, off):
+                inflight[0] += 1
+                fut = loop.run_in_executor(_DISK_POOL, _pwrite, fd, data, off)
+                fut.add_done_callback(lambda _f: inflight.__setitem__(0, inflight[0] - 1))
+                return asyncio.shield(fut)
+
             async def _worker(wid):
                 nonlocal m
                 if wid > 0:
@@ -1759,18 +1794,21 @@ class Manager:
                     want_bytes = byte_end - byte_start
                     cur_off = byte_start
                     got_bytes = 0
+                    rec_idx = c_start
 
-                    for attempt in range(4):
+                    for attempt in range(5):
                         if j.get('cancel'):
                             raise asyncio.CancelledError()
                         wait_fw = flood_until[0] - time.time()
                         if wait_fw > 0:
                             await asyncio.sleep(min(wait_fw, 60.0))
+                        it = None
                         try:
                             async with self.dl_sem:
-                                async for chunk in cl.iter_download(
+                                it = cl.iter_download(
                                     m.media, offset=cur_off, chunk_size=REQ, request_size=REQ, file_size=size
-                                ):
+                                )
+                                async for chunk in it:
                                     if j.get('cancel'):
                                         raise asyncio.CancelledError()
                                     if not chunk:
@@ -1778,13 +1816,16 @@ class Manager:
                                     take = chunk[:want_bytes - got_bytes]
                                     if not take:
                                         break
-                                    c_idx = cur_off // REQ
-                                    await loop.run_in_executor(_DISK_POOL, _pwrite, fd, take, cur_off)
+                                    await _write_async(take, cur_off)
                                     cur_off += len(take)
                                     got_bytes += len(take)
                                     if not first_chunk_ev.is_set():
                                         first_chunk_ev.set()
-                                    _record_chunk(c_idx, len(take))
+                                    # a chunk is "done" ONLY when all of its bytes are on disk; the streamer
+                                    # serves everything below `contig`, so a half chunk must never count.
+                                    while rec_idx < c_end and cur_off >= min(size, (rec_idx + 1) * REQ):
+                                        _record_chunk(rec_idx, min(size, (rec_idx + 1) * REQ) - rec_idx * REQ)
+                                        rec_idx += 1
                                     if got_bytes >= want_bytes:
                                         break
                             if got_bytes >= want_bytes:
@@ -1797,7 +1838,7 @@ class Manager:
                                 flood_until[0] = max(flood_until[0], time.time() + min(fw_sec + 2, 90))
                                 await asyncio.sleep(min(fw_sec + 2, 60))
                             else:
-                                if attempt == 3:
+                                if attempt == 4:
                                     raise w_err
                                 await asyncio.sleep(1.2 * (attempt + 1))
                             # Refresh message reference on FileReferenceExpiredError (deduplicated across workers)
@@ -1810,14 +1851,31 @@ class Manager:
                                             m = m_ref
                                     except Exception:
                                         pass
+                        finally:
+                            if it is not None:      # un-closed iterators leak MTProto senders on cross-DC files
+                                try:
+                                    await asyncio.wait_for(self.a_close(it), 5)
+                                except BaseException:
+                                    pass
+                    else:
+                        # every attempt ended short WITHOUT an exception -> fail loudly instead of leaving a hole
+                        raise IOError(f"chunk {c_start}-{c_end} अपूर्ण: Telegram कडून data मिळाला नाही")
 
             if remaining_chunks > 0:
-                await asyncio.gather(*(_worker(w) for w in range(max_workers)))
+                tasks = [asyncio.ensure_future(_worker(w)) for w in range(max_workers)]
+                try:
+                    await asyncio.gather(*tasks)
+                except BaseException:
+                    for t in tasks:                 # one worker failed: stop the others BEFORE fd is closed
+                        t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
 
             if j.get('cancel'):
                 raise asyncio.CancelledError()
-            if j['done'] < size:
+            if j['done'] < size or len(done_chunks) < total_chunks:
                 raise IOError(f"अपूर्ण download ({j['done']}/{size})")
+            await _drain()
 
             os.ftruncate(fd, size)
             os.close(fd)
@@ -1837,6 +1895,7 @@ class Manager:
             ev('cached')
             await loop.run_in_executor(None, cache_evict, 0)
         except asyncio.CancelledError:
+            await _drain()
             if fd is not None:
                 try:
                     os.close(fd)
@@ -1849,6 +1908,7 @@ class Manager:
             ev('none')
             raise
         except Exception as e:
+            await _drain()
             if fd is not None:
                 try:
                     os.close(fd)
@@ -3191,6 +3251,160 @@ def _dl_state(aid, chat, mid):
         }
     return {'state': 'none', 'done': 0, 'contig': 0, 'size': 0, 'speed': 0, 'threads': DL_CFG['threads']}
 
+
+# ───────────── media serving (disk / growing .part / direct Telegram) ─────────────
+def _disk_range(cp, key, start, length):
+    """Serve [start, start+length) of a finished cache file. Marks it busy so TTL cleanup waits."""
+    _reader_enter(key)
+    try:
+        with open(cp, 'rb') as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(DISK_READ_BUF, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                bw_add(len(chunk))
+                _LAST_USE[key] = time.time()
+                yield chunk
+    finally:
+        _reader_exit(key)
+
+def _telegram_range(aid, chat, mid, pos, remaining, size, it=None, retries=4):
+    """Stream bytes [pos, pos+remaining) straight from Telegram. If the connection hiccups half-way
+    (flood-wait, timeout, DC reset) the stream is re-opened at the exact byte where it stopped, so the
+    player never receives a response that silently ends early (= video stops / file corrupt)."""
+    attempts = 0
+    while remaining > 0:
+        try:
+            if it is None:
+                it = M.call(M.a_iter(aid, chat, mid, pos - pos % REQ, size))
+            skip = pos % REQ
+            while remaining > 0:
+                chunk = M.call(M.a_next(it), 120)
+                if not chunk:
+                    break
+                if skip:
+                    chunk, skip = chunk[skip:], 0
+                chunk = chunk[:remaining]
+                if chunk:
+                    pos += len(chunk)
+                    remaining -= len(chunk)
+                    bw_add(len(chunk))
+                    yield chunk
+            if remaining <= 0:
+                return
+            raise IOError('Telegram stream ended early')
+        except Exception as e:
+            attempts += 1
+            print(f"[stream] telegram range retry {attempts}/{retries} at byte {pos}: {type(e).__name__}: {e}", flush=True)
+            if attempts > retries:
+                return
+            time.sleep(min(1.5 * attempts, 6))
+        finally:
+            if it is not None:
+                try:
+                    M.call(M.a_close(it), 10)
+                except Exception:
+                    pass
+                it = None
+
+def _job_range(j, key, cp, part, start, length, aid, chat, mid, size):
+    """Serve [start, start+length) while the multi-thread server download is still running.
+    ONE file handle is kept for the whole response: it stays valid when .part is renamed to the final
+    name AND when the cache gets cleaned. If the job fails, the rest is streamed from Telegram."""
+    _reader_enter(key)
+    f = None
+    pos, remaining, cond = start, length, j['cond']
+    try:
+        while remaining > 0:
+            with cond:
+                while True:
+                    st_now = j.get('state')
+                    contig_now = j.get('contig', 0)
+                    if st_now == 'cached' or contig_now > pos or st_now in ('error', 'none') or j.get('cancel'):
+                        break
+                    cond.wait(timeout=0.5)
+                st_now = j.get('state')
+                contig_now = size if st_now == 'cached' else j.get('contig', 0)
+            if st_now in ('error', 'none') or j.get('cancel'):
+                break
+            avail = min(remaining, max(0, contig_now - pos))
+            if avail <= 0:
+                if st_now == 'cached':
+                    break
+                continue
+            if f is None:
+                for path in (cp, part):
+                    try:
+                        # buffering=0 is REQUIRED: a buffered reader would read ahead into the not-yet-written
+                        # part of the growing file and later serve those stale zeros after a seek.
+                        f = open(path, 'rb', buffering=0)
+                        break
+                    except OSError:
+                        f = None
+                if f is None:
+                    break
+            f.seek(pos)
+            chunk = f.read(min(DISK_READ_BUF, avail))
+            if not chunk:
+                break
+            pos += len(chunk)
+            remaining -= len(chunk)
+            bw_add(len(chunk))
+            _LAST_USE[key] = time.time()
+            yield chunk
+        if remaining > 0 and not j.get('cancel'):
+            yield from _telegram_range(aid, chat, mid, pos, remaining, size)
+    finally:
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+        _reader_exit(key)
+
+def _media_response(aid, chat, mid, info, size, start, length, partial, mime, h, probe=False, force_cache=False):
+    key = _ckey(aid, chat, mid)
+    cp = _cpath(key)
+    part = cp + '.part'
+    status = 206 if partial else 200
+    kw = dict(status=status, mimetype=mime, headers=h, direct_passthrough=True)
+
+    cur_st = _dl_state(aid, chat, mid)
+    if cur_st['state'] == 'cached' and os.path.isfile(cp) and os.path.getsize(cp) == size:
+        return Response(_disk_range(cp, key, start, length), **kw)
+
+    j = None
+    if not probe and (force_cache or DL_CFG.get('auto_cache', True)):
+        try:
+            j, _ = _start_server_dl_job(aid, chat, mid, info=info, force=False)
+        except Exception:
+            j = None
+    else:
+        with DL_LOCK:
+            j = DL.get(key)
+
+    if j and not probe and j.get('state') in ('downloading', 'cached') and start <= j.get('contig', 0) + 12 * MB:
+        return Response(_job_range(j, key, cp, part, start, length, aid, chat, mid, size), **kw)
+
+    if not STREAMS.acquire(timeout=25):
+        raise ApiError('खूप downloads चालू आहेत — थोड्या वेळाने', 503)
+    try:
+        it = M.call(M.a_iter(aid, chat, mid, start - start % REQ, size))
+    except Exception:
+        STREAMS.release()
+        raise
+
+    def gen():
+        try:
+            yield from _telegram_range(aid, chat, mid, start, length, size, it=it)
+        finally:
+            STREAMS.release()
+    return Response(gen(), **kw)
+
+
 def _start_server_dl_job(aid, chat, mid, info=None, force=False):
     """Starts a multi-threaded background download job to CACHE_DIR if not already running/cached."""
     key = _ckey(aid, chat, mid)
@@ -3255,139 +3469,8 @@ def api_file():
     if st['limit'] and st['used'] + length > st['limit']:
         raise ApiError('या महिन्याची bandwidth मर्यादा संपली — फक्त text चालतो', 429)
     mime, h = _file_headers(info, mid, start, end, size, partial)
-    key = _ckey(aid, chat, mid)
-    cp = _cpath(key)
-    part = cp + '.part'
-
-    # 1) Already cached on server disk -> serve immediately with 1 MB high-speed buffer!
-    cur_st = _dl_state(aid, chat, mid)
-    if cur_st['state'] == 'cached' and os.path.isfile(cp) and os.path.getsize(cp) == size:
-        def gen_disk():
-            remaining = length
-            with open(cp, 'rb') as f:
-                f.seek(start)
-                while remaining > 0:
-                    chunk = f.read(min(DISK_READ_BUF, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    bw_add(len(chunk))
-                    yield chunk
-        return Response(gen_disk(), status=206 if partial else 200, mimetype=mime, headers=h, direct_passthrough=True)
-
-    # 2) Whenever a file/video/media is opened in the browser OR Download (?dl=1) is clicked,
-    #    automatically start the multi-threaded server download in the background!
-    is_probe = (start == 0 and end == 0)
-    j = None
-    if DL_CFG.get('auto_cache', True) and not is_probe:
-        try:
-            j, _ = _start_server_dl_job(aid, chat, mid, info=info, force=False)
-        except Exception:
-            j = None
-    else:
-        with DL_LOCK:
-            j = DL.get(key)
-
-    # 3) If the multi-threaded server download is active and the requested `start` is within
-    #    (or close to) the contiguous downloaded region (`contig`), stream directly from the
-    #    growing server disk file (.part / final) at full multi-threaded speed!
-    if j and not is_probe and j.get('state') in ('downloading', 'cached') and start <= j.get('contig', 0) + 12 * MB:
-        def gen_from_server_job():
-            pos = start
-            remaining = length
-            cond = j['cond']
-            while remaining > 0:
-                with cond:
-                    while True:
-                        st_now = j.get('state')
-                        contig_now = j.get('contig', 0)
-                        if st_now == 'cached' or contig_now > pos or st_now in ('error', 'none') or j.get('cancel'):
-                            break
-                        cond.wait(timeout=0.5)
-                    st_now = j.get('state')
-                    contig_now = j['size'] if st_now == 'cached' else j.get('contig', 0)
-                if st_now in ('error', 'none') or j.get('cancel'):
-                    # Fallback to direct Telegram stream for remaining bytes so browser download never breaks
-                    if remaining > 0 and not j.get('cancel'):
-                        try:
-                            it_fb = M.call(M.a_iter(aid, chat, mid, pos - pos % REQ, size))
-                            skip_fb = pos % REQ
-                            try:
-                                while remaining > 0:
-                                    ch_fb = M.call(M.a_next(it_fb), 120)
-                                    if not ch_fb:
-                                        break
-                                    if skip_fb:
-                                        ch_fb, skip_fb = ch_fb[skip_fb:], 0
-                                    ch_fb = ch_fb[:remaining]
-                                    remaining -= len(ch_fb)
-                                    bw_add(len(ch_fb))
-                                    yield ch_fb
-                            finally:
-                                try:
-                                    M.call(M.a_close(it_fb), 10)
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
-                    break
-                target_file = cp if (st_now == 'cached' and os.path.isfile(cp)) else part
-                avail = min(remaining, max(0, contig_now - pos))
-                if avail <= 0:
-                    if st_now == 'cached':
-                        break
-                    continue
-                read_len = min(DISK_READ_BUF, avail)
-                try:
-                    with open(target_file, 'rb') as f:
-                        f.seek(pos)
-                        chunk = f.read(read_len)
-                except OSError:
-                    if os.path.isfile(cp):
-                        with open(cp, 'rb') as f:
-                            f.seek(pos)
-                            chunk = f.read(read_len)
-                    else:
-                        break
-                if not chunk:
-                    break
-                pos += len(chunk)
-                remaining -= len(chunk)
-                bw_add(len(chunk))
-                yield chunk
-        return Response(gen_from_server_job(), status=206 if partial else 200, mimetype=mime, headers=h, direct_passthrough=True)
-
-    # 4) Fallback / Random-access Range seek (e.g. MP4 moov atom at end of file before server download reaches end,
-    #    or when disk is full): stream directly from Telegram while background server caching continues!
-    if not STREAMS.acquire(timeout=25):
-        raise ApiError('खूप downloads चालू आहेत — थोड्या वेळाने', 503)
-    try:
-        it = M.call(M.a_iter(aid, chat, mid, start - start % REQ, size))
-    except Exception:
-        STREAMS.release()
-        raise
-
-    def gen():
-        skip, remaining = start % REQ, length
-        try:
-            while remaining > 0:
-                chunk = M.call(M.a_next(it), 120)
-                if not chunk:
-                    break
-                if skip:
-                    chunk, skip = chunk[skip:], 0
-                chunk = chunk[:remaining]
-                remaining -= len(chunk)
-                bw_add(len(chunk))
-                yield chunk
-        finally:
-            try:
-                M.call(M.a_close(it), 10)
-            except Exception:
-                pass
-            STREAMS.release()
-
-    return Response(gen(), status=206 if partial else 200, mimetype=mime, headers=h, direct_passthrough=True)
+    return _media_response(aid, chat, mid, info, size, start, length, partial, mime, h,
+                           probe=(start == 0 and end == 0))
 
 
 # --- Server disk cache & Download Manager APIs
@@ -3701,85 +3784,7 @@ def public_share_stream(token, name):
     start, end, partial = parse_range(request.headers.get('Range'), size)
     length = end - start + 1
     mime, h = _file_headers(info, mid, start, end, size, partial)
-    key = _ckey(aid, chat, mid)
-    cp = _cpath(key)
-    part = cp + '.part'
-    cur_st = _dl_state(aid, chat, mid)
-    if cur_st['state'] == 'cached' and os.path.isfile(cp) and os.path.getsize(cp) == size:
-        def gen_disk():
-            remaining = length
-            with open(cp, 'rb') as f:
-                f.seek(start)
-                while remaining > 0:
-                    chunk = f.read(min(DISK_READ_BUF, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    bw_add(len(chunk))
-                    yield chunk
-        return Response(gen_disk(), status=206 if partial else 200, mimetype=mime, headers=h, direct_passthrough=True)
-    try:
-        j, _ = _start_server_dl_job(aid, chat, mid, info=info, force=False)
-    except Exception:
-        j = None
-    if j and j.get('state') in ('downloading', 'cached') and start <= j.get('contig', 0) + 12 * MB:
-        def gen_prog():
-            pos, remaining, cond = start, length, j['cond']
-            while remaining > 0:
-                with cond:
-                    while True:
-                        st_now = j.get('state')
-                        contig_now = j.get('contig', 0)
-                        if st_now == 'cached' or contig_now > pos or st_now in ('error', 'none') or j.get('cancel'):
-                            break
-                        cond.wait(timeout=0.5)
-                    st_now = j.get('state')
-                    contig_now = j['size'] if st_now == 'cached' else j.get('contig', 0)
-                if st_now in ('error', 'none') or j.get('cancel'):
-                    break
-                target_file = cp if (st_now == 'cached' and os.path.isfile(cp)) else part
-                avail = min(remaining, max(0, contig_now - pos))
-                if avail <= 0:
-                    if st_now == 'cached':
-                        break
-                    continue
-                with open(target_file, 'rb') as f:
-                    f.seek(pos)
-                    chunk = f.read(min(DISK_READ_BUF, avail))
-                if not chunk:
-                    break
-                pos += len(chunk)
-                remaining -= len(chunk)
-                bw_add(len(chunk))
-                yield chunk
-        return Response(gen_prog(), status=206 if partial else 200, mimetype=mime, headers=h, direct_passthrough=True)
-    if not STREAMS.acquire(timeout=25):
-        raise ApiError('Server busy', 503)
-    try:
-        it = M.call(M.a_iter(aid, chat, mid, start - start % REQ, size))
-    except Exception:
-        STREAMS.release()
-        raise
-    def gen_direct():
-        skip, remaining = start % REQ, length
-        try:
-            while remaining > 0:
-                chunk = M.call(M.a_next(it), 120)
-                if not chunk:
-                    break
-                if skip:
-                    chunk, skip = chunk[skip:], 0
-                chunk = chunk[:remaining]
-                remaining -= len(chunk)
-                bw_add(len(chunk))
-                yield chunk
-        finally:
-            try:
-                M.call(M.a_close(it), 10)
-            except Exception:
-                pass
-            STREAMS.release()
-    return Response(gen_direct(), status=206 if partial else 200, mimetype=mime, headers=h, direct_passthrough=True)
+    return _media_response(aid, chat, mid, info, size, start, length, partial, mime, h, force_cache=True)
 
 @bp.get('/api/ghost/list')
 @api

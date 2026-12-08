@@ -3830,26 +3830,52 @@ def stream(msg_id, filename):
                                  "Telegram user account login कर. (" + type(e).__name__ + ")"}), 502
 
     def generate():
+        # If Telegram hiccups half-way (FloodWait / timeout / DC reset) the old code just stopped, leaving the
+        # browser with a response shorter than its Content-Length -> video freezes / file is cut. Now the stream
+        # is re-opened at the exact byte where it stopped (up to 4 times) before giving up.
+        nonlocal agen
+        pos, remaining, attempts = start, length, 0
         try:
-            sent = 0
-            first = True
-            while sent < length:
-                chunk = tg(_stream_next(agen), timeout=60)
-                _bridge_touch(gid, msg_id)
-                if chunk is None:
-                    break
-                if first:
-                    chunk = chunk[skip:]
-                    first = False
-                if len(chunk) > length - sent:
-                    chunk = chunk[:length - sent]
-                sent += len(chunk)
-                yield chunk
+            while remaining > 0:
+                try:
+                    if agen is None:
+                        fc = pos // STREAM_CHUNK
+                        nch = ((pos % STREAM_CHUNK) + remaining + STREAM_CHUNK - 1) // STREAM_CHUNK
+                        agen = tg(_stream_open(gid, msg_id, fc, nch), timeout=30)
+                    skip, first = pos % STREAM_CHUNK, True
+                    while remaining > 0:
+                        chunk = tg(_stream_next(agen), timeout=60)
+                        _bridge_touch(gid, msg_id)
+                        if chunk is None:
+                            break
+                        if first:
+                            chunk, first = chunk[skip:], False
+                        chunk = chunk[:remaining]
+                        if chunk:
+                            pos += len(chunk)
+                            remaining -= len(chunk)
+                            yield chunk
+                    if remaining <= 0:
+                        return
+                    raise IOError("telegram stream ended early")
+                except Exception as e:
+                    attempts += 1
+                    print(f"[stream] retry {attempts}/4 {gid}/{msg_id} at byte {pos}: {type(e).__name__}: {e}", flush=True)
+                    if agen is not None:
+                        try:
+                            tg(_stream_close(agen), timeout=10)
+                        except Exception:
+                            pass
+                        agen = None
+                    if attempts > 4:
+                        return
+                    time.sleep(min(1.5 * attempts, 6))
         finally:
-            try:
-                tg(_stream_close(agen), timeout=10)
-            except Exception:
-                pass
+            if agen is not None:
+                try:
+                    tg(_stream_close(agen), timeout=10)
+                except Exception:
+                    pass
 
     headers = {
         "Content-Type": ctype,
