@@ -260,7 +260,7 @@ function listTime(t){if(!t)return '';const d=new Date(t*1e3),n=new Date();if(day
 const COLS=['#e17076','#faa774','#a695e7','#7bc862','#6ec9cb','#65aadd','#ee7aae'];
 const colorOf=id=>COLS[Math.abs(Number(id)||0)%COLS.length];
 function toast(m,ms){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',ms||3200)}
-let _reauthPromise=null;
+let _reauthPromise=null,_reauthDead=false,_ended=false;
 async function tryAutoReauth(){
  if(_reauthPromise)return _reauthPromise;
  const dt=S.dlTok||LS.get('pwa_dt','');
@@ -269,6 +269,7 @@ async function tryAutoReauth(){
   try{
    const r=await fetch('/app/enter',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Requested-With':'app'},body:JSON.stringify({dt})});
    if(r.ok){const d=await r.json();if(d.dt){S.dlTok=d.dt;LS.set('pwa_dt',d.dt)}return true}
+   if(r.status===401)_reauthDead=true;
   }catch(e){}
   return false;
  })().finally(()=>{_reauthPromise=null});
@@ -300,12 +301,33 @@ async function api(path,body,opt){const o={credentials:'same-origin'};if(opt&&op
   let d0={};try{d0=await r.clone().json()}catch(e){}
   if(!d0.error&&(await tryAutoReauth())){
    r=await fetch(path,o);
-  }
+  }else if(!d0.error&&_reauthDead){sessionEnded()}
  }
  let d={};try{d=await r.json()}catch(e){}
  if(!r.ok){if(r.status===404&&!d.error)throw new Error('Session expired — get a new link from the bot');const e=new Error(d.error||('error '+r.status));e.status=r.status;e.data=d;throw e}
  if(S.offline&&navigator.onLine)setNetStatus(true,false);
  return d}
+async function wipeLocal(){
+ // forget the saved re-login token + cached chats of this browser (preferences, bookmarks, templates stay)
+ try{Object.keys(localStorage).filter(k=>/^tg_(pwa_dt|acc|accs_cache|mcache_all|drafts_cache|cf_cache|bw_cache|dlcfg_cache|dl_.*)$/.test(k)).forEach(k=>localStorage.removeItem(k))}catch(e){}
+ try{const ks=await caches.keys();await Promise.all(ks.filter(k=>k.indexOf('tghub-data')===0).map(k=>caches.delete(k)))}catch(e){}
+ S.dlTok='';
+}
+async function sessionEnded(){
+ if(_ended)return;_ended=true;
+ await wipeLocal();
+ toast('🔒 Logout झालं — bot कडून नवीन link घ्या',4000);
+ setTimeout(()=>location.replace('/app/'),1200);
+}
+function logoutHere(){
+ modal('🚪 Logout',[h('div',{class:'mut',style:'line-height:1.5',text:'या browser मधून logout करायचं? परत login करायला bot कडून नवीन link लागेल. तुमचं Telegram account बंद होणार नाही.'})],
+  [{t:'Cancel'},{t:'Logout',c:'p',async fn(c){
+   c();_ended=true;
+   try{await fetch('/app/logout',{method:'POST',credentials:'same-origin',headers:{'X-Requested-With':'app','Content-Type':'application/json'},body:'{}'})}catch(e){}
+   await wipeLocal();
+   location.replace('/app/');
+  }}]);
+}
 const A=(o)=>Object.assign({acc:S.acc},o);
 const fileUrl=(b,dl)=>'/app/api/file?'+Q(Object.assign({},b,S.dlTok?{dt:S.dlTok}:{},dl?{dl:1}:{}));
 const cur=()=>S.accs.find(a=>a.id===S.acc)||{};
@@ -1917,6 +1939,7 @@ function openDrawer(noRefresh){const dr=$('#dr'),c=cur(),st=S.st||{};dr.replaceC
   h('div',{class:'it',on:{click(){closeDrawer();profile()}}},'✎','Edit Profile & Photo'),
   h('div',{class:'it',on:{click(){closeDrawer();settings()}}},'⚙','Settings'),
   h('div',{class:'it',on:{click(){S.set.theme=document.documentElement.dataset.theme==='dark'?'light':'dark';saveSet()}}},'🌙','Toggle Night Mode'),
+  h('div',{class:'it',on:{click(){closeDrawer();logoutHere()}}},'🚪','Logout (this browser)'),
   h('div',{class:'mut',style:'padding:12px 18px;font-size:12px',text:S.bw?`📊 ${(S.bw.used/1048576).toFixed(0)} MB used`+(S.bw.limit?` / ${(S.bw.limit/1073741824).toFixed(1)} GB`:' (unlimited)')+` (${S.bw.month})`:''})
  );
  if(!$('#drawer').classList.contains('on'))pushNav('drawer');

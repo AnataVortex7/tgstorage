@@ -2251,14 +2251,56 @@ def _dl_key():
     import hashlib
     return hashlib.sha256(('tg-dl-token-v2|' + SESSION_KEY).encode()).digest()
 
-def _make_dl_tok(ttl=86400 * 7):
+# ───────── web-browser session revocation ("logout from all browsers") ─────────
+# Browser sessions are signed cookies and re-login tokens are HMACs, i.e. stateless: the server cannot "delete"
+# them one by one. Instead every session / token carries a generation number (epoch). "Logout all browsers"
+# just raises the epoch stored in Mongo -> every older cookie + saved re-login token stops working at once.
+# Telegram accounts (the main account sessions) are NOT touched.
+_AUTH_EP = {'v': 0, 'ts': 0.0}
+_AUTH_EP_LOCK = threading.Lock()
+
+def auth_epoch():
+    """Current web-session generation (cached 5 s so we don't hit Mongo on every request)."""
+    if time.time() - _AUTH_EP['ts'] < 5:
+        return _AUTH_EP['v']
+    with _AUTH_EP_LOCK:
+        if time.time() - _AUTH_EP['ts'] >= 5:
+            try:
+                if M is not None:
+                    d = M.meta.find_one({'_id': 'web_auth'}) or {}
+                    _AUTH_EP['v'] = max(_AUTH_EP['v'], int(d.get('epoch', 0)))
+            except Exception:
+                pass                                   # Mongo blip: keep the last known epoch
+            _AUTH_EP['ts'] = time.time()
+    return _AUTH_EP['v']
+
+def revoke_all_web_sessions():
+    """Log out EVERY browser / installed web-app from the Telegram web UI. Returns the new epoch.
+    Raises if the database is unavailable, so the bot never claims success when nothing happened."""
+    if M is None:
+        raise RuntimeError('Telegram UI बंद आहे')
+    from pymongo import ReturnDocument
+    r = M.meta.find_one_and_update({'_id': 'web_auth'}, {'$inc': {'epoch': 1}, '$set': {'at': time.time()}},
+                                   upsert=True, return_document=ReturnDocument.AFTER)
+    ep = int((r or {}).get('epoch', 0))
+    with _AUTH_EP_LOCK:
+        _AUTH_EP['v'] = max(_AUTH_EP['v'], ep)
+        _AUTH_EP['ts'] = time.time()
+    with TOKENS_LOCK:
+        TOKENS.clear()                                 # unused one-time login links die too
+    return ep
+
+def _dl_sig(key, exp_s, ep):
     import hmac, hashlib
+    msg = f'dl:{exp_s}' if ep == 0 else f'dl:{exp_s}:{ep}'   # epoch 0 == old format, so nobody is logged out by the upgrade
+    return hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
+
+def _make_dl_tok(ttl=86400 * 7):
     key = _dl_key()
     if not key:
         raise RuntimeError('SESSION_KEY not configured')
     exp = int(time.time() + ttl)
-    sig = hmac.new(key, f'dl:{exp}'.encode(), hashlib.sha256).hexdigest()
-    return f'{exp}.{sig}'
+    return f'{exp}.{_dl_sig(key, exp, auth_epoch())}'
 
 def _verify_dl_tok(tok):
     import hmac, hashlib
@@ -2268,11 +2310,11 @@ def _verify_dl_tok(tok):
     exp_s, _, sig = str(tok).partition('.')
     if not exp_s.isdigit() or int(exp_s) < time.time():
         return False
-    want = hmac.new(key, f'dl:{exp_s}'.encode(), hashlib.sha256).hexdigest()
+    want = _dl_sig(key, exp_s, auth_epoch())
     return secrets.compare_digest(sig.encode(), want.encode())
 
 def session_ok():
-    if bool(session.get('tg_ok')) and time.time() < session.get('tg_exp', 0):
+    if bool(session.get('tg_ok')) and time.time() < session.get('tg_exp', 0) and session.get('ep', 0) == auth_epoch():
         return True
     if request.method in ('GET', 'HEAD') and request.path.rstrip('/') in ('/app/api/file', '/app/api/thumb', '/app/api/avatar'):
         if _verify_dl_tok(request.args.get('dt', '')):
@@ -2526,6 +2568,7 @@ def enter():
         session.clear()
         session.permanent = True
         session['tg_ok'], session['tg_exp'], session['a'] = True, now + UI_SESSION_SECS, True
+        session['ep'] = auth_epoch()
         return jsonify(ok=1, dt=_make_dl_tok(UI_SESSION_SECS))
     hit = None
     with TOKENS_LOCK:
@@ -2537,13 +2580,24 @@ def enter():
         if hit:
             del TOKENS[hit]
     if not hit:
+        if dt_tok and not tok:
+            # saved re-login token is revoked/expired ("logout from all browsers"): tell the app to forget it.
+            # Not a guess at a one-time link, so it must not count towards the IP lock-out.
+            return jsonify(error='session ended'), 401
         FAILS[k].append(now)
         time.sleep(1)
         abort(404)
     session.clear()
     session.permanent = True
     session['tg_ok'], session['tg_exp'], session['a'] = True, now + UI_SESSION_SECS, True
+    session['ep'] = auth_epoch()
     return jsonify(ok=1, dt=_make_dl_tok(UI_SESSION_SECS))
+
+@bp.post('/logout')
+def logout_this_browser():
+    """Logout of THIS browser only (cookie). The app also forgets its saved re-login token + cached chats."""
+    session.clear()
+    return jsonify(ok=1)
 
 def api(fn):
     import functools

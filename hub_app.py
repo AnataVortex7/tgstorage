@@ -67,7 +67,7 @@ if ADMIN_TOTP_SECRET:
         raise RuntimeError('ADMIN_TOTP_SECRET चुकीचा आहे (base32 अक्षरं A-Z आणि 2-7 हवीत)')
 STEALTH_TRIGGER = os.environ.get('STEALTH_TRIGGER', '').strip()          # असेल तर अनोळखीला उत्तरच नाही
 STEPUP_SECS = int(float(os.environ.get('STEPUP_MINUTES', '10')) * 60)
-SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl', 'kn', 'kg', 'ky', 'kz'}                            # यासाठी ताजा 2FA code लागतो
+SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl', 'kn', 'kg', 'ky', 'kz', 'wy'}                            # यासाठी ताजा 2FA code लागतो
 KOYEB_DEFAULT = [os.environ.get('KOYEB_URL', '').rstrip('/')]
 AGENT_MASTER = os.environ.get('AGENT_MASTER') or hashlib.sha256(
     f'agent|{COLAB_SECRET}|{TG_TOKEN}'.encode()).hexdigest()
@@ -619,6 +619,19 @@ def on_callback(cbid, uid, chat, mid, data):
             ok = tgweb.M.remove_account(aid, logout=(len(parts) > 2 and parts[2] == '1'))
             ans('✅ काढला' if ok else 'सापडला नाही', not ok)
             t, kb = ta_view(); show(chat, mid, t, kb); return
+    if kind == 'wl':
+        ans(); t, kb = weblogout_view(); show(chat, mid, t, kb); return
+    if kind == 'wy':
+        if not TG_ON:
+            ans('Telegram UI बंद आहे', True); return
+        try:
+            tgweb.revoke_all_web_sessions()
+        except Exception as e:
+            ans(f'❌ झालं नाही: {type(e).__name__}', True); return
+        ans('✅ सगळे web browsers logout झाले', True)
+        t, kb = ta_view()
+        show(chat, mid, t + '\n\n✅ <b>सगळे web browsers logout झाले.</b> नवा link घेऊन परत login करता येईल. Telegram accounts चालूच आहेत.', kb)
+        return
     if kind == 'sb':
         ans(); t, kb = sb_view(); show(chat, mid, t, kb); return
     if kind == 'sl':
@@ -885,6 +898,9 @@ def on_message(uid, chat, text, mid=None):
 
     if text.split(' ', 1)[0].split('@')[0].lower() in ('/servers', '/addserver', '/delserver'):
         monitor_cmd(chat, text); return
+    if text.split('@')[0].strip().lower() == '/weblogout':
+        t, kb = weblogout_view()
+        tg('sendMessage', chat_id=chat, text=t, parse_mode='HTML', reply_markup=kb); return
     if text == '/logout':
         if uid in ENV_ADMINS:
             tg('sendMessage', chat_id=chat, text='हा कायमचा admin आहे (env) — logout होत नाही'); return
@@ -1250,8 +1266,17 @@ def ta_view():
     st = tgweb.bw_status()
     lines += ['', f"📊 {st['used'] / 1048576:.1f} MB" + (f" / {st['limit'] / 1073741824:.1f} GB" if st['limit'] else ' (no limit)') + f" ({st['month']})"]
     rows.append([{'text': '🌐 UI उघडा (एकदाचा link)', 'callback_data': 'tg'}])
+    rows.append([{'text': '🔒 सगळ्या web browsers वरून logout', 'callback_data': 'wl'}])
     rows.append(back)
     return '\n'.join(lines), {'inline_keyboard': rows}
+
+def weblogout_view():
+    return ('🔒 <b>सगळ्या web browsers वरून logout?</b>\n\n'
+            '• Telegram UI (/app) चे सगळे browsers / installed apps आत्ता logout होतील\n'
+            '• प्रत्येक user ला परत login साठी bot चा नवा link लागेल\n'
+            '• तुमचे Telegram accounts logout होत नाहीत — ते चालूच राहतात'), \
+           {'inline_keyboard': [[{'text': '🔒 हो, सगळे browsers logout करा', 'callback_data': 'wy'}],
+                                [{'text': '⬅️ रद्द', 'callback_data': 'ta'}]]}
 
 def tp_view(aid):
     a = next((x for x in tgweb.M.accounts_view() if x['id'] == aid), None)
@@ -1723,6 +1748,12 @@ term.writeln('\x1b[90mPC online नसेल तर commands queue होता�
 </body></html>
 """
 
+def _web_epoch():
+    try:
+        return tgweb.auth_epoch() if TG_ON else 0
+    except Exception:
+        return 0
+
 def _pc_term_auth():
     """Hub च्या cookie session किंवा one-time token (?k=) ने check करतो — admin logged in असायला हवा."""
     tok = request.args.get('k', '').strip()
@@ -1740,8 +1771,9 @@ def _pc_term_auth():
             session['a'] = True
             session['tg_ok'] = True
             session['tg_exp'] = now + 7200
+            session['ep'] = _web_epoch()
             return
-    if session.get('a') or (session.get('tg_ok') and time.time() < session.get('tg_exp', 0)):
+    if session.get('ep', 0) == _web_epoch() and (session.get('a') or (session.get('tg_ok') and time.time() < session.get('tg_exp', 0))):
         return
     abort(403)
 
