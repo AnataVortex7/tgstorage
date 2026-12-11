@@ -3525,7 +3525,7 @@ def _keylock(key):
 # in parallel, flood-waiting the single Telegram connection and starving waitress's worker threads (which
 # then makes totally unrelated requests — status checks, the admin terminal, other users — time out too).
 # Background pre-caching is a nice-to-have, so it backs off instead of piling on when already busy.
-_BG_FILL_LIMIT = _env_int("BG_CACHE_FILL_LIMIT", 1)
+_BG_FILL_LIMIT = _env_int("BG_CACHE_FILL_LIMIT", 2)
 _bg_fill_sem = threading.Semaphore(_BG_FILL_LIMIT)
 
 def _cache_path(gid, msg_id):
@@ -3700,6 +3700,7 @@ def download(msg_id, filename):
         _cache_stats["hits"] += 1
         return send_file(hit, mimetype="application/octet-stream", as_attachment=True,
                          download_name=row["filename"], conditional=True, max_age=0)
+    cache_fill_bg(gid, msg_id, row["size"])  # first downloader streams now; later users / resumes are served from disk
     return _range_response(gid, msg_id, row["size"], "application/octet-stream", row["filename"], "attachment")
 
 # ── Inline viewing (stream from Telegram, no full download) ──────────────

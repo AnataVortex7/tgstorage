@@ -141,7 +141,7 @@ Secret बनवण्याच्या commands:
 | `TG_MAX_TRANSMISSIONS` | `8` | एकाच वेळी किती Telegram file transfers (pyrogram default 1 होतं → video अडकत होता) |
 | `STREAM_STALL_SECONDS` | `25` (Backup Browser) / `30` (`/app`) | Telegram कडून इतके सेकंद data आला नाही तर stream त्याच byte वरून पुन्हा उघडतो |
 | `DL_STALL_SECONDS` | `60` | `/app` server-download मध्ये एक तुकडा इतका वेळ अडकला तर पुन्हा प्रयत्न |
-| `BG_CACHE_FILL_LIMIT` | `1` | एकाच वेळी background cache fills |
+| `BG_CACHE_FILL_LIMIT` | `2` | एकाच वेळी background cache fills |
 
-`/download` आता फाइल आधी server वर पूर्ण उतरवत नाही — लगेच Telegram मधून stream करतो (Range + ETag), म्हणून browser बंद करून
+`/download` आता फाइल आधी server वर पूर्ण उतरवत नाही — लगेच Telegram मधून stream करतो (Range + ETag) आणि background मध्ये cache भरतो; cache पूर्ण झाली की बाकी users ना disk वरून जाते, म्हणून browser बंद करून
 पुन्हा उघडल्यावर **Resume** त्याच byte पासून पुढे चालतो.
