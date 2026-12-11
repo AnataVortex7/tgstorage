@@ -134,3 +134,14 @@ Secret बनवण्याच्या commands:
 * **Restart-safe restore:** backup Telegram वर पोहोचला की (`tgbak backup` 🔒 दाखवतो) server restart/redeploy/disk-wipe नंतरही restore होतो — तो भाग Telegram मधून server disk वर खेचला जातो आणि त्याच क्षणी user ला stream होतो (disk भरली असेल तर थेट pass-through). Restart नंतर Telegram client सुरू होईपर्यंत `503` + retry, client आपोआप थांबून पुढे चालू ठेवतो.
 * ⚠️ Backup आधी server disk वर येतो, मग Telegram ला जातो — मोठ्या backups साठी server ला तेवढी free disk हवी (नसेल तर server `507` देतो).
 * Token चं *नाव* password म्हणून चालत नाही — फक्त पूर्ण token.
+
+## 🎬 Video / download स्थिरता (env, सगळे optional)
+| Key | Default | अर्थ |
+|---|---|---|
+| `TG_MAX_TRANSMISSIONS` | `8` | एकाच वेळी किती Telegram file transfers (pyrogram default 1 होतं → video अडकत होता) |
+| `STREAM_STALL_SECONDS` | `25` (Backup Browser) / `30` (`/app`) | Telegram कडून इतके सेकंद data आला नाही तर stream त्याच byte वरून पुन्हा उघडतो |
+| `DL_STALL_SECONDS` | `60` | `/app` server-download मध्ये एक तुकडा इतका वेळ अडकला तर पुन्हा प्रयत्न |
+| `BG_CACHE_FILL_LIMIT` | `1` | एकाच वेळी background cache fills |
+
+`/download` आता फाइल आधी server वर पूर्ण उतरवत नाही — लगेच Telegram मधून stream करतो (Range + ETag), म्हणून browser बंद करून
+पुन्हा उघडल्यावर **Resume** त्याच byte पासून पुढे चालतो.

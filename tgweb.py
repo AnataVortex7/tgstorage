@@ -60,6 +60,11 @@ LEASE_SECS = 45
 CHUNK = 8 * MB                                              # browser → server upload तुकडा
 REQ = 512 * 1024                                            # Telegram MTProto 512 KB chunk
 DISK_READ_BUF = 1024 * 1024                                 # 1 MB fast server → browser read buffer
+# Telegram sometimes just goes quiet (DC hiccup / dropped connection) WITHOUT raising an error. Nothing ever timed
+# that out, so one stripe hung forever: the video froze at that spot and the download never finished.
+CHUNK_STALL_S = max(15, int(os.environ.get('DL_STALL_SECONDS', '60') or 60))   # server download: no data this long -> retry the stripe
+STREAM_STALL_S = max(8, int(os.environ.get('STREAM_STALL_SECONDS', '30') or 30))  # browser stream: no data this long -> re-open at the same byte
+JOB_STALL_S = 30                                            # waiting for the growing .part this long without progress -> stream direct from Telegram
 UPDIR = os.path.join(tempfile.gettempdir(), 'tgup')
 CACHE_DIR = os.path.join(tempfile.gettempdir(), 'tgcache')  # Telegram → server disk (अर्धवट = .part)
 DISK_CACHE = int(float(os.environ.get('DISK_CACHE_GB', '20')) * 1024 ** 3)
@@ -572,6 +577,18 @@ class Manager:
             coro.close()
             raise ApiError('Telegram engine अजून सुरू झालं नाही — थोड्या वेळाने प्रयत्न करा', 503)
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+
+    def call_c(self, coro, timeout=60):
+        """Like call(), but a timed-out coroutine is CANCELLED (no zombie reads left running on the Telegram loop)."""
+        if not self.loop.is_running():
+            coro.close()
+            raise ApiError('Telegram engine अजून सुरू झालं नाही — थोड्या वेळाने प्रयत्न करा', 503)
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        try:
+            return fut.result(timeout)
+        except BaseException:
+            fut.cancel()
+            raise
 
     # --- lease
     def _lease(self):
@@ -1796,7 +1813,7 @@ class Manager:
                     got_bytes = 0
                     rec_idx = c_start
 
-                    for attempt in range(5):
+                    for attempt in range(6):
                         if j.get('cancel'):
                             raise asyncio.CancelledError()
                         wait_fw = flood_until[0] - time.time()
@@ -1808,15 +1825,29 @@ class Manager:
                                 it = cl.iter_download(
                                     m.media, offset=cur_off, chunk_size=REQ, request_size=REQ, file_size=size
                                 )
-                                async for chunk in it:
+                                _ait = it.__aiter__()
+                                while True:
+                                    try:
+                                        chunk = await asyncio.wait_for(_ait.__anext__(), CHUNK_STALL_S)
+                                    except StopAsyncIteration:
+                                        break
                                     if j.get('cancel'):
                                         raise asyncio.CancelledError()
                                     if not chunk:
                                         break
+                                    if isinstance(chunk, memoryview):
+                                        chunk = chunk.tobytes()
+                                    # Every block must be EXACTLY as long as the file layout says. A short block in the
+                                    # middle would shift all later bytes (file "downloads" fully but is damaged after
+                                    # that point) -> refuse it, the retry re-reads this offset.
+                                    exp_len = min(REQ, size - cur_off)
+                                    if len(chunk) != exp_len:
+                                        raise IOError(f'Telegram ने offset {cur_off} वर {len(chunk)} bytes दिले, {exp_len} हवे होते')
                                     take = chunk[:want_bytes - got_bytes]
                                     if not take:
                                         break
                                     await _write_async(take, cur_off)
+                                    j['ts'] = time.time()
                                     cur_off += len(take)
                                     got_bytes += len(take)
                                     if not first_chunk_ev.is_set():
@@ -1838,7 +1869,7 @@ class Manager:
                                 flood_until[0] = max(flood_until[0], time.time() + min(fw_sec + 2, 90))
                                 await asyncio.sleep(min(fw_sec + 2, 60))
                             else:
-                                if attempt == 4:
+                                if attempt == 5:
                                     raise w_err
                                 await asyncio.sleep(1.2 * (attempt + 1))
                             # Refresh message reference on FileReferenceExpiredError (deduplicated across workers)
@@ -3327,24 +3358,33 @@ def _disk_range(cp, key, start, length):
 
 def _telegram_range(aid, chat, mid, pos, remaining, size, it=None, retries=4):
     """Stream bytes [pos, pos+remaining) straight from Telegram. If the connection hiccups half-way
-    (flood-wait, timeout, DC reset) the stream is re-opened at the exact byte where it stopped, so the
-    player never receives a response that silently ends early (= video stops / file corrupt)."""
+    (flood-wait, timeout, DC reset, silent stall) the stream is re-opened at the exact byte where it stopped, so the
+    player never receives a response that silently ends early (= video stops / file corrupt). Every block is
+    length-checked: a short block in the middle would shift all following bytes."""
     attempts = 0
     while remaining > 0:
         try:
             if it is None:
-                it = M.call(M.a_iter(aid, chat, mid, pos - pos % REQ, size))
+                it = M.call_c(M.a_iter(aid, chat, mid, pos - pos % REQ, size), 30)
             skip = pos % REQ
+            cidx = pos // REQ
             while remaining > 0:
-                chunk = M.call(M.a_next(it), 120)
+                chunk = M.call_c(M.a_next(it), STREAM_STALL_S)
                 if not chunk:
                     break
+                if isinstance(chunk, memoryview):
+                    chunk = chunk.tobytes()
+                exp_len = min(REQ, size - cidx * REQ)
+                if len(chunk) != exp_len:
+                    raise IOError(f'Telegram sent {len(chunk)} bytes for block {cidx}, expected {exp_len}')
+                cidx += 1
                 if skip:
                     chunk, skip = chunk[skip:], 0
                 chunk = chunk[:remaining]
                 if chunk:
                     pos += len(chunk)
                     remaining -= len(chunk)
+                    attempts = 0                       # progress made: a later hiccup gets a fresh set of retries
                     bw_add(len(chunk))
                     yield chunk
             if remaining <= 0:
@@ -3354,12 +3394,13 @@ def _telegram_range(aid, chat, mid, pos, remaining, size, it=None, retries=4):
             attempts += 1
             print(f"[stream] telegram range retry {attempts}/{retries} at byte {pos}: {type(e).__name__}: {e}", flush=True)
             if attempts > retries:
+                print(f"[stream] giving up at byte {pos} ({remaining} bytes short)", flush=True)
                 return
             time.sleep(min(1.5 * attempts, 6))
         finally:
             if it is not None:
                 try:
-                    M.call(M.a_close(it), 10)
+                    M.call_c(M.a_close(it), 10)
                 except Exception:
                     pass
                 it = None
@@ -3373,15 +3414,23 @@ def _job_range(j, key, cp, part, start, length, aid, chat, mid, size):
     pos, remaining, cond = start, length, j['cond']
     try:
         while remaining > 0:
+            stalled = False
             with cond:
+                wait_t0 = time.time()
                 while True:
                     st_now = j.get('state')
                     contig_now = j.get('contig', 0)
                     if st_now == 'cached' or contig_now > pos or st_now in ('error', 'none') or j.get('cancel'):
                         break
+                    if time.time() - max(j.get('ts', 0), wait_t0) > JOB_STALL_S:
+                        stalled = True                 # the server download is stuck right here -> don't hang the player
+                        break
                     cond.wait(timeout=0.5)
                 st_now = j.get('state')
                 contig_now = size if st_now == 'cached' else j.get('contig', 0)
+            if stalled:
+                print(f"[stream] server download stalled before byte {pos}; streaming the rest directly", flush=True)
+                break
             if st_now in ('error', 'none') or j.get('cancel'):
                 break
             avail = min(remaining, max(0, contig_now - pos))
@@ -3495,7 +3544,7 @@ def _start_server_dl_job(aid, chat, mid, info=None, force=False):
                 'mime': info.get('mime') or 'application/octet-stream',
                 'size': size, 'done': 0, 'contig': 0, 'speed': 0,
                 'threads': DL_CFG['threads'], 'state': 'downloading', 'err': '',
-                'started_at': time.time(), 'cond': threading.Condition()
+                'started_at': time.time(), 'ts': time.time(), 'cond': threading.Condition()
             }
             DL[key] = j
             M.dl_tasks[key] = asyncio.run_coroutine_threadsafe(M.a_download(key), M.loop)

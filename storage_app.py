@@ -26,6 +26,11 @@ def _env_int(name, default):
     except (TypeError, ValueError):
         return default
 
+# pyrogram lets only ONE file transfer run per client by default, and a transfer holds that slot for as long as its
+# stream is open. One video player (several Range requests) + a background cache fill + a download then block each
+# other: playback freezes in the middle and downloads stall. Allow several at once.
+TG_TRANSMISSIONS = max(2, min(16, _env_int("TG_MAX_TRANSMISSIONS", 8)))
+
 API_ID          = _env_int("API_ID", 0)
 API_HASH        = os.environ.get("API_HASH", "")
 BOT_TOKEN       = os.environ.get("BOT_TOKEN", "")
@@ -667,6 +672,7 @@ def run_telegram():
             session_string=sess or None,
             in_memory=True,
             sleep_threshold=12,
+            max_concurrent_transmissions=TG_TRANSMISSIONS,
         )
 
         # ── /start TOKEN — ask the owner to approve a web login ──────────
@@ -941,12 +947,25 @@ def run_telegram():
         _index_status["status"] = f"telegram error: {type(e).__name__}: {e}"
         print(f"[tg] FATAL — Telegram client stopped: {e}", flush=True)
 
-def tg(coro, timeout=120):
-    """Run a coroutine on the Telegram event loop from any thread."""
+def tg(coro, timeout=120, cancel=False):
+    """Run a coroutine on the Telegram event loop from any thread.
+    cancel=True: when the wait times out the coroutine is CANCELLED too. Without this a timed-out stream read keeps
+    running as a zombie on the Telegram loop and keeps holding pyrogram's file-transfer slot, so every next
+    request for a video waits behind it (= video freezes / downloads hang)."""
     if not _tg_ready.is_set():
         coro.close()
         raise RuntimeError("Telegram अजून connect झालं नाही (status bar बघ / logs तपास)")
-    return asyncio.run_coroutine_threadsafe(coro, _tg_loop).result(timeout=timeout)
+    fut = asyncio.run_coroutine_threadsafe(coro, _tg_loop)
+    try:
+        return fut.result(timeout=timeout)
+    except BaseException:
+        if cancel:
+            fut.cancel()
+        raise
+
+def tgs(coro, timeout=25):
+    """tg() for streaming reads: short stall timeout (proxies cut idle connections after ~60 s) + cancel on timeout."""
+    return tg(coro, timeout=timeout, cancel=True)
 
 def _rd():
     """Client used to READ the group: user account if configured, else the bot."""
@@ -1125,7 +1144,8 @@ async def _start_user(sess):
     _warmed = False
     c = Client(name="tg_user", api_id=API_ID, api_hash=API_HASH,
                device_model=os.environ.get("TG_DEVICE_MODEL", "Desktop"), system_version=os.environ.get("TG_SYSTEM_VERSION", "Windows 11 x64"), app_version=os.environ.get("TG_APP_VERSION", "7.3.1 x64"),
-               lang_code="en", session_string=sess, in_memory=True, sleep_threshold=120)
+               lang_code="en", session_string=sess, in_memory=True, sleep_threshold=120,
+               max_concurrent_transmissions=TG_TRANSMISSIONS)
     c.add_handler(RawUpdateHandler(_on_raw_update), group=-1)
     await c.start()
     me = await c.get_me()
@@ -3505,7 +3525,7 @@ def _keylock(key):
 # in parallel, flood-waiting the single Telegram connection and starving waitress's worker threads (which
 # then makes totally unrelated requests — status checks, the admin terminal, other users — time out too).
 # Background pre-caching is a nice-to-have, so it backs off instead of piling on when already busy.
-_BG_FILL_LIMIT = _env_int("BG_CACHE_FILL_LIMIT", 3)
+_BG_FILL_LIMIT = _env_int("BG_CACHE_FILL_LIMIT", 1)
 _bg_fill_sem = threading.Semaphore(_BG_FILL_LIMIT)
 
 def _cache_path(gid, msg_id):
@@ -3666,64 +3686,21 @@ def api_cache():
 @app.route("/download/<int:msg_id>/<path:filename>")
 @require_auth
 def download(msg_id, filename):
-    """Download a file: from the disk cache if present, else fetch from Telegram (and cache it)."""
+    """Download a file. Cached on the server -> send_file (Range/resume). Otherwise it is streamed from Telegram
+    RIGHT AWAY with full Range support: the browser gets its first bytes in seconds (no proxy time-out while the
+    server pulls the whole file first), and when the browser is closed / the network drops, "Resume" continues
+    from the exact byte instead of starting over."""
     gid = req_group()
-    row = db_one("SELECT filename, size FROM files WHERE group_id=? AND msg_id=?", (gid, msg_id)) if gid else None
-    if not row:
+    row = db_one("SELECT filename, size, mime_type FROM files WHERE group_id=? AND msg_id=?", (gid, msg_id)) if gid else None
+    if not row or not row["size"]:
         return jsonify({"error": "file not found in index"}), 404
     from flask import send_file
     hit = cache_get(gid, msg_id, row["size"])
     if hit:
         _cache_stats["hits"] += 1
-    else:
-        hit = cache_fill(gid, msg_id, row["size"])
-    if hit:
         return send_file(hit, mimetype="application/octet-stream", as_attachment=True,
                          download_name=row["filename"], conditional=True, max_age=0)
-    tmp_path = os.path.join(TMP_DIR, f"{msg_id}_{secrets.token_hex(4)}")
-
-    async def _dl():
-        cl, msg = await _resolve_msg(gid, msg_id)
-        if not msg:
-            return False
-        _bridge_touch(gid, msg_id, hold=3600)       # keep the copy alive while downloading
-        try:
-            return bool(await cl.download_media(msg, file_name=tmp_path))
-        finally:
-            _bridge_release(gid, msg_id)
-
-    def _cleanup():
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
-
-    try:
-        ok = tg(_dl(), timeout=7200)
-    except Exception as e:
-        _cleanup()
-        return jsonify({"error": str(e)}), 500
-    if not ok or not os.path.exists(tmp_path):
-        _cleanup()
-        return jsonify({"error": "file no longer exists in Telegram"}), 404
-
-    def stream_and_clean():
-        try:
-            with open(tmp_path, "rb") as f:
-                while True:
-                    chunk = f.read(1048576)
-                    if not chunk:
-                        break
-                    yield chunk
-        finally:
-            _cleanup()
-
-    headers = {
-        "Content-Disposition": _content_disposition("attachment", row["filename"]),
-        "Content-Type": "application/octet-stream",
-        "Content-Length": str(os.path.getsize(tmp_path)),
-    }
-    return Response(stream_with_context(stream_and_clean()), headers=headers)
+    return _range_response(gid, msg_id, row["size"], "application/octet-stream", row["filename"], "attachment")
 
 # ── Inline viewing (stream from Telegram, no full download) ──────────────
 STREAM_CHUNK = 1024 * 1024      # pyrogram stream_media chunk size (1 MiB)
@@ -3812,17 +3789,50 @@ def stream(msg_id, filename):
         return send_file(hit, mimetype=ctype.split(";")[0], conditional=True, max_age=3600,
                          download_name=row["filename"], as_attachment=False)
     cache_fill_bg(gid, msg_id, size)         # first view: stream now, cache in background
+    return _range_response(gid, msg_id, size, ctype, row["filename"], "inline")
+
+_LAST_MODIFIED = "Wed, 01 Jan 2025 00:00:00 GMT"
+STREAM_STALL_S = max(8, _env_int("STREAM_STALL_SECONDS", 25))   # no data from Telegram this long -> re-open at the same byte
+
+def _expected_chunk_len(idx, size):
+    """Exact length Telegram must return for 1 MiB chunk number `idx` of a file of `size` bytes."""
+    return max(0, min(STREAM_CHUNK, size - idx * STREAM_CHUNK))
+
+def _range_response(gid, msg_id, size, ctype, filename, disposition):
+    """Range-aware response (206/200) streamed straight from Telegram. Used for inline viewing AND downloads.
+    * every Telegram block is length-checked: a short block in the middle would shift all following bytes
+      (= file that downloads "fully" but is damaged from some point on) -> it is treated as an error and re-fetched
+    * a stall / Telegram error re-opens the stream at the exact byte where it stopped (up to 4 times in a row)
+    * ETag + Last-Modified + Accept-Ranges so a browser can Resume an interrupted download."""
+    etag = f'"{abs(gid)}-{msg_id}-{size}"'
     rng = _parse_range(request.headers.get("Range"), size)
+    ifr = (request.headers.get("If-Range") or "").strip()
+    if rng not in (None, "bad") and ifr and ifr not in (etag, _LAST_MODIFIED):
+        rng = None                           # the browser's copy is of something else -> send the whole file
     if rng == "bad":
         return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
     start, end = rng if rng else (0, size - 1)
     length = end - start + 1
-    first_chunk = start // STREAM_CHUNK
-    skip = start % STREAM_CHUNK
-    nchunks = (skip + length + STREAM_CHUNK - 1) // STREAM_CHUNK
+    headers = {
+        "Content-Type": ctype,
+        "Content-Length": str(length),
+        "Accept-Ranges": "bytes",
+        "ETag": etag,
+        "Last-Modified": _LAST_MODIFIED,
+        "Content-Disposition": _content_disposition(disposition, filename),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600" if disposition == "inline" else "private, no-cache",
+    }
+    if rng:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    status = 206 if rng else 200
+    if request.method == "HEAD":
+        return Response(status=status, headers=headers)
 
+    first_chunk = start // STREAM_CHUNK
+    nchunks = ((start % STREAM_CHUNK) + length + STREAM_CHUNK - 1) // STREAM_CHUNK
     try:
-        agen = tg(_stream_open(gid, msg_id, first_chunk, nchunks), timeout=30)
+        agen = tgs(_stream_open(gid, msg_id, first_chunk, nchunks), timeout=30)
     except Exception as e:
         print(f"[stream] cannot open {gid}/{msg_id}: {type(e).__name__}: {e}", flush=True)
         return jsonify({"error": "File bot ला उघडता येत नाही. Bot या group/channel मध्ये admin आहे का ते बघ. "
@@ -3830,9 +3840,6 @@ def stream(msg_id, filename):
                                  "Telegram user account login कर. (" + type(e).__name__ + ")"}), 502
 
     def generate():
-        # If Telegram hiccups half-way (FloodWait / timeout / DC reset) the old code just stopped, leaving the
-        # browser with a response shorter than its Content-Length -> video freezes / file is cut. Now the stream
-        # is re-opened at the exact byte where it stopped (up to 4 times) before giving up.
         nonlocal agen
         pos, remaining, attempts = start, length, 0
         try:
@@ -3841,20 +3848,26 @@ def stream(msg_id, filename):
                     if agen is None:
                         fc = pos // STREAM_CHUNK
                         nch = ((pos % STREAM_CHUNK) + remaining + STREAM_CHUNK - 1) // STREAM_CHUNK
-                        agen = tg(_stream_open(gid, msg_id, fc, nch), timeout=30)
-                    skip, first = pos % STREAM_CHUNK, True
+                        agen = tgs(_stream_open(gid, msg_id, fc, nch), timeout=30)
+                    cidx, skip, first = pos // STREAM_CHUNK, pos % STREAM_CHUNK, True
                     while remaining > 0:
-                        chunk = tg(_stream_next(agen), timeout=60)
+                        raw = tgs(_stream_next(agen), timeout=STREAM_STALL_S)
                         _bridge_touch(gid, msg_id)
-                        if chunk is None:
+                        if raw is None:
                             break
+                        want = _expected_chunk_len(cidx, size)
+                        if len(raw) != want:
+                            raise IOError(f"Telegram sent {len(raw)} bytes for chunk {cidx}, expected {want}")
+                        cidx += 1
+                        chunk = raw
                         if first:
                             chunk, first = chunk[skip:], False
                         chunk = chunk[:remaining]
                         if chunk:
                             pos += len(chunk)
                             remaining -= len(chunk)
-                            yield chunk
+                            attempts = 0               # made progress: a later hiccup gets a fresh set of retries
+                            yield bytes(chunk)
                     if remaining <= 0:
                         return
                     raise IOError("telegram stream ended early")
@@ -3863,32 +3876,22 @@ def stream(msg_id, filename):
                     print(f"[stream] retry {attempts}/4 {gid}/{msg_id} at byte {pos}: {type(e).__name__}: {e}", flush=True)
                     if agen is not None:
                         try:
-                            tg(_stream_close(agen), timeout=10)
+                            tg(_stream_close(agen), timeout=10, cancel=True)
                         except Exception:
                             pass
                         agen = None
                     if attempts > 4:
+                        print(f"[stream] giving up {gid}/{msg_id} at byte {pos}/{start + length}", flush=True)
                         return
                     time.sleep(min(1.5 * attempts, 6))
         finally:
             if agen is not None:
                 try:
-                    tg(_stream_close(agen), timeout=10)
+                    tg(_stream_close(agen), timeout=10, cancel=True)
                 except Exception:
                     pass
 
-    headers = {
-        "Content-Type": ctype,
-        "Content-Length": str(length),
-        "Accept-Ranges": "bytes",
-        "Content-Disposition": _content_disposition("inline", row["filename"]),
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "private, max-age=3600",
-    }
-    if rng:
-        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    return Response(stream_with_context(generate()),
-                    status=206 if rng else 200, headers=headers)
+    return Response(stream_with_context(generate()), status=status, headers=headers)
 
 @app.route("/sendtobot/<int:msg_id>", methods=["POST"])
 @require_api
