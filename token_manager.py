@@ -490,48 +490,148 @@ def pending_syncs():
             _persist(tok)
     return out
 
-def check_and_clean_disk(max_disk_gb=None, ttl_seconds=86400):
+# ── local cache = LRU: keep everything until the disk cap is reached, then drop the least recently used ──────────
+# A cache file is only a COPY (the durable copy is the Telegram message), so dropping one is always safe once the
+# part is synced. A restore that needs a dropped part simply downloads it from Telegram again and streams it.
+_pins, _pins_lock = {}, threading.Lock()
+
+def pin(path):
+    """A part that is being streamed / downloaded right now must not be evicted."""
+    with _pins_lock:
+        _pins[path] = _pins.get(path, 0) + 1
+
+def unpin(path):
+    with _pins_lock:
+        n = _pins.get(path, 0) - 1
+        if n > 0:
+            _pins[path] = n
+        else:
+            _pins.pop(path, None)
+
+def _pinned(path):
+    with _pins_lock:
+        return _pins.get(path, 0) > 0
+
+def touch(path):
+    """Mark a cache file as 'used just now' (LRU order = modification time)."""
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+def _owners():
+    owner = {}                                       # path -> (token, part)
+    for tok, info in _tokens.items():
+        for e in info["backups"]:
+            for p in e["parts"]:
+                if p.get("path"):
+                    owner[p["path"]] = (tok, p)
+    return owner
+
+def _scan_cache(now):
+    files, total = [], 0
+    for root, _, names in os.walk(CACHE_DIR):
+        for fn in names:
+            fp = os.path.join(root, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            total += st.st_size
+            if fn.endswith(".part") and now - st.st_mtime < 6 * 3600:
+                continue                             # transfer in progress - never touch
+            files.append({"path": fp, "mtime": st.st_mtime, "size": st.st_size})
+    files.sort(key=lambda x: x["mtime"])             # oldest use first
+    return files, total
+
+def cache_usage():
+    """(bytes used, number of files) of the local cache."""
+    n = used = 0
+    for root, _, names in os.walk(CACHE_DIR):
+        for fn in names:
+            try:
+                used += os.path.getsize(os.path.join(root, fn)); n += 1
+            except OSError:
+                pass
+    return used, n
+
+def ensure_room(need, min_free=256 << 20, max_gb=None, evict=True):
+    """True if `need` more bytes fit in the cache (cap TOKEN_DISK_GB, default 13) AND the real disk keeps `min_free`
+    free. With evict=True the least recently used SYNCED files are deleted until it fits (unsynced files, pinned files
+    and transfers in progress are never touched). evict=False only answers the question."""
+    if max_gb is None:
+        max_gb = _env_float("TOKEN_DISK_GB", 13.0)
+    max_bytes = int(max_gb * (1 << 30))
+    need = int(need)
+    if need > max_bytes:
+        return False                                 # can never be cached: caller streams it straight from Telegram
+
+    def free():
+        try:
+            return shutil.disk_usage(CACHE_DIR).free
+        except OSError:
+            return 1 << 60
+
+    with _lock:
+        _ensure_loaded()
+        files, total = _scan_cache(time.time())
+        # .part files of running transfers count towards `total` (scan) but are not evictable
+        def fits():
+            return total + need <= max_bytes and free() >= need + min_free
+        if fits():
+            return True
+        if not evict:
+            return False
+        owner, touched = _owners(), set()
+        for item in list(files):
+            if fits():
+                break
+            if _pinned(item["path"]):
+                continue
+            ref = owner.get(item["path"])
+            if ref is not None and not ref[1].get("tg_synced"):
+                continue                             # the only copy - keep
+            try:
+                os.remove(item["path"])
+            except OSError:
+                continue
+            total -= item["size"]
+            if ref:
+                ref[1]["path"] = None
+                touched.add(ref[0])
+            print(f"[disk_guard] LRU evicted {item['path']} ({item['size'] >> 20} MB) to make room for {need >> 20} MB", flush=True)
+        for tok in touched:
+            _persist(tok)
+        return fits()
+
+def check_and_clean_disk(max_disk_gb=None, ttl_seconds=None):
     """
-    Guards the local cache directory:
-    1. Files older than ttl_seconds that are synced to Telegram (or orphaned / not tracked) are removed.
-    2. If the cache is above max_disk_gb (env TOKEN_DISK_GB, default 13) it is pruned down to ~77 % of that:
-       synced files first (oldest first), unsynced ones only as a last resort.
+    Safety net for the local cache directory (ensure_room() already evicts on demand):
+    1. Optional TTL: env TOKEN_CACHE_TTL_H hours (default 0 = OFF -> files stay until the disk cap is reached).
+    2. If the cache is above max_disk_gb (env TOKEN_DISK_GB, default 13) it is pruned to 90 %:
+       synced files first (least recently used first), unsynced ones only as a last resort.
     Telegram references (tg_msg_id) are kept, so a restore can always re-download from Telegram.
-    In-progress uploads (*.part, younger than 6 h) are never touched.
+    Pinned files and in-progress transfers (*.part, younger than 6 h) are never touched.
     """
     if max_disk_gb is None:
         max_disk_gb = _env_float("TOKEN_DISK_GB", 13.0)
+    if ttl_seconds is None:
+        ttl_seconds = _env_float("TOKEN_CACHE_TTL_H", 0.0) * 3600
     with _lock:
         _ensure_loaded()
         if not os.path.isdir(CACHE_DIR):
             return
         now = time.time()
-        owner = {}                                   # path -> (token, part)
-        for tok, info in _tokens.items():
-            for e in info["backups"]:
-                for p in e["parts"]:
-                    if p.get("path"):
-                        owner[p["path"]] = (tok, p)
-        files = []
-        total = 0
-        for root, _, names in os.walk(CACHE_DIR):
-            for fn in names:
-                fp = os.path.join(root, fn)
-                try:
-                    st = os.stat(fp)
-                except OSError:
-                    continue
-                total += st.st_size
-                if fn.endswith(".part") and now - st.st_mtime < 6 * 3600:
-                    continue                         # upload in progress — never touch
-                files.append({"path": fp, "mtime": st.st_mtime, "size": st.st_size})
-        files.sort(key=lambda x: x["mtime"])
+        owner = _owners()
+        files, total = _scan_cache(now)
         max_bytes = int(max_disk_gb * (1 << 30))
-        target = int(max_bytes * 10 / 13)
+        target = int(max_bytes * 0.9)
         touched = set()
 
         def drop(item, mark_lost):
             nonlocal total
+            if _pinned(item["path"]):
+                return False
             try:
                 os.remove(item["path"])
             except OSError:
@@ -552,10 +652,11 @@ def check_and_clean_disk(max_disk_gb=None, ttl_seconds=86400):
             ref = owner.get(item["path"])
             return ref is None or ref[1].get("tg_synced")
 
-        for item in list(files):                     # pass 1 — TTL
-            if now - item["mtime"] > ttl_seconds and synced_or_orphan(item):
-                drop(item, False)
-        if total > max_bytes:                        # pass 2 — size limit
+        if ttl_seconds and ttl_seconds > 0:          # pass 1 - TTL (off by default)
+            for item in list(files):
+                if now - item["mtime"] > ttl_seconds and synced_or_orphan(item):
+                    drop(item, False)
+        if total > max_bytes:                        # pass 2 - size limit, LRU order
             for item in list(files):
                 if total <= target:
                     break
@@ -567,3 +668,101 @@ def check_and_clean_disk(max_disk_gb=None, ttl_seconds=86400):
                 drop(item, True)
         for tok in touched:
             _persist(tok)
+
+
+# ── restore state per token (shown in the bot: running / ok / failed + why) ──────────────────────────────────────
+RESTORE_HIST = 15
+
+def _rs(info):
+    r = info.get("restore")
+    if not isinstance(r, dict):
+        r = info["restore"] = {"status": "idle"}
+    if not isinstance(r.get("history"), list):
+        r["history"] = []
+    return r
+
+def _hist(r, status, msg):
+    r["history"].append({"t": time.time(), "s": status, "m": str(msg)[:300]})
+    del r["history"][:-RESTORE_HIST]
+
+def restore_begin(token_str, filename, total, start=0, parts=1):
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        r, now = _rs(info), time.time()
+        resume = (start > 0 and r.get("filename") == filename and now - r.get("updated", 0) < 900
+                  and r.get("status") in ("running", "interrupted", "failed"))
+        r.update(status="running", filename=filename, total=int(total), parts=int(parts), updated=now, error="", sent=int(start))
+        if resume:
+            r["retries"] = r.get("retries", 0) + 1
+            _hist(r, "running", f"client reconnected - resuming at {start >> 20} MB (retry #{r['retries']})")
+        else:
+            r.update(started=now, retries=0, part=0, source="")
+            _hist(r, "running", f"restore started: {filename} ({int(total) >> 20} MB, {parts} part(s))")
+        _persist(token_str)
+
+def restore_progress(token_str, sent, **extra):
+    """Cheap in-memory update while bytes flow (persisted with the next state change)."""
+    with _lock:
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        r = _rs(info)
+        r.update(sent=int(sent), updated=time.time(), **extra)
+
+def restore_note(token_str, msg, status=None, persist=True):
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        r = _rs(info)
+        r["updated"] = time.time()
+        if status:
+            r["status"] = status
+        _hist(r, status or r.get("status", "info"), msg)
+        if persist:
+            _persist(token_str)
+
+def restore_done(token_str, msg="restore finished OK"):
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        r = _rs(info)
+        r.update(status="ok", updated=time.time(), finished=time.time(), error="")
+        if r.get("total"):
+            r["sent"] = r["total"]
+        _hist(r, "ok", msg)
+        _persist(token_str)
+
+def restore_fail(token_str, err):
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        r = _rs(info)
+        r.update(status="failed", updated=time.time(), error=str(err)[:400])
+        _hist(r, "failed", err)
+        _persist(token_str)
+
+def restore_interrupted(token_str, sent):
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return
+        r = _rs(info)
+        r.update(status="interrupted", updated=time.time(), sent=int(sent))
+        _hist(r, "interrupted", f"connection to the client closed at {int(sent) >> 20} MB (client will resume)")
+        _persist(token_str)
+
+def restore_dump():
+    """{token name: restore dict} for the /log bundle (no token strings)."""
+    with _lock:
+        _ensure_loaded()
+        return {i["name"]: copy.deepcopy(i.get("restore") or {}) for i in _tokens.values()}

@@ -5258,7 +5258,7 @@ def _finish_upload(up, want_sha=None, want_md5=None):
                         "server_sha256": sha, "server_md5": md5}), 422
     parts = up.finalize()
     entry = token_manager.record_backup(up.token, up.fname, up.size, parts, sha256=sha, md5=md5, orig_name=up.orig)
-    token_manager.check_and_clean_disk(ttl_seconds=86400)
+    token_manager.check_and_clean_disk()
     _SYNC_WAKE.set()                                   # upload to Telegram soon (not only every 10 min)
     return jsonify({"ok": True, "token_name": up.tname, "filename": up.fname, "orig_name": up.orig, "size": up.size,
                     "parts": len(parts), "sha256": sha, "md5": md5,
@@ -5279,8 +5279,8 @@ def hapi_rclone_backup(token_str=None):
         return jsonify({"ok": False, "msg": "Content-Length required (for streams / very big files use the tgbak client)"}), 411
     if length > (int(tok_info["limit_mb"]) << 20):
         return jsonify({"ok": False, "msg": f"backup size ({length // 1048576} MB) exceeds token limit of {tok_info['limit_mb']} MB"}), 413
-    if length + (256 << 20) > _disk_free():
-        return jsonify({"ok": False, "msg": "not enough free disk space on the server"}), 507
+    if not token_manager.ensure_room(length):
+        return jsonify({"ok": False, "msg": "not enough free disk space on the server (old cache could not be cleared)"}), 507
 
     ext = (request.args.get("ext") or request.headers.get("X-Backup-Ext") or "tar.gz").strip(".")
     if not _EXT_OK.match(ext):                         # ext comes from the client → whitelist (path traversal)
@@ -5323,8 +5323,8 @@ def hapi_rclone_upload_start():
     if declared and declared > (int(tok_info["limit_mb"]) << 20):
         return jsonify({"ok": False, "msg": f"size {declared // 1048576} MB exceeds token limit of {tok_info['limit_mb']} MB "
                                             f"(admin can raise it: /setlimit {tok_info['name']} <MB>)"}), 413
-    if declared and declared + (256 << 20) > _disk_free():
-        return jsonify({"ok": False, "msg": "not enough free disk space on the server"}), 507
+    if declared and not token_manager.ensure_room(declared):
+        return jsonify({"ok": False, "msg": "not enough free disk space on the server (old cache could not be cleared)"}), 507
     _reap_uploads()
     up = _BkUpload(tok_info, _safe_name(d.get("name")))
     with _UPLOADS_LOCK:
@@ -5355,8 +5355,8 @@ def hapi_rclone_upload_chunk(uid):
             up.discard()
             with _UPLOADS_LOCK: _UPLOADS.pop(uid, None)
             return jsonify({"ok": False, "msg": f"exceeds token limit of {tok_info['limit_mb']} MB"}), 413
-        if length + (64 << 20) > _disk_free():
-            return jsonify({"ok": False, "msg": "not enough free disk space on the server"}), 507
+        if not token_manager.ensure_room(length, min_free=64 << 20):
+            return jsonify({"ok": False, "msg": "not enough free disk space on the server (old cache could not be cleared)"}), 507
         inp, left, start_size = request.environ["wsgi.input"], length, up.size
         try:
             while left > 0:
@@ -5421,32 +5421,65 @@ def _local_part(p):
     path = p.get("path")
     return path if path and os.path.exists(path) else None
 
+def _exs(ex):
+    return f"{type(ex).__name__}: {ex}" if str(ex) else f"{type(ex).__name__} (timeout / no answer from Telegram)"
+
+DL_ATTEMPTS = max(1, _env_int("PART_DL_ATTEMPTS", 4))
+
 def _part_dl_worker(tok, fname, p, st):
+    """Telegram -> server disk. Up to DL_ATTEMPTS tries; a retry RESUMES at the last whole 1 MiB chunk. Every problem is
+    written to the server log AND to the token's restore history (visible in the bot)."""
+    t0 = time.time()
     try:
-        gid = _resolve_backup_gid()
-        nchunks = (p["size"] + STREAM_CHUNK - 1) // STREAM_CHUNK
-        agen = tg(_stream_open(gid, p["tg_msg_id"], 0, nchunks), timeout=90)
-        try:
-            with open(st["tmp"], "wb") as f:
-                while st["written"] < p["size"]:
-                    chunk = tg(_stream_next(agen), timeout=180)
-                    if chunk is None:
-                        break
-                    chunk = chunk[:p["size"] - st["written"]]
-                    f.write(chunk); f.flush()
-                    st["written"] += len(chunk)
-                    st["ts"] = time.time()
-        finally:
-            try: tg(_stream_close(agen), timeout=10)
-            except Exception: pass
-        if st["written"] != p["size"]:
-            raise IOError(f"short download ({st['written']} of {p['size']} bytes)")
+        n_chunks = (p["size"] + STREAM_CHUNK - 1) // STREAM_CHUNK
+        for attempt in range(1, DL_ATTEMPTS + 1):
+            agen = None
+            try:
+                if not _tg_ready.wait(60):
+                    raise IOError("Telegram client is not connected yet (server just started?)")
+                gid = _resolve_backup_gid()
+                first = st["written"] // STREAM_CHUNK
+                if first and not os.path.exists(st["tmp"]):
+                    first = 0
+                st["written"] = first * STREAM_CHUNK
+                agen = tg(_stream_open(gid, p["tg_msg_id"], first, n_chunks - first), timeout=60)
+                got_first = False
+                with open(st["tmp"], "r+b" if first else "wb") as f:
+                    f.seek(st["written"]); f.truncate()
+                    while st["written"] < p["size"]:
+                        chunk = tg(_stream_next(agen), timeout=90)
+                        if chunk is None:
+                            break
+                        chunk = chunk[:p["size"] - st["written"]]
+                        f.write(chunk); f.flush()
+                        st["written"] += len(chunk)
+                        st["ts"] = time.time()
+                        if not got_first:
+                            got_first = True
+                            if attempt > 1 or time.time() - t0 > 20:
+                                token_manager.restore_note(tok, f"Telegram answered after {time.time() - t0:.0f}s "
+                                                                f"(part {p['name']}, attempt {attempt})", persist=False)
+                if st["written"] != p["size"]:
+                    raise IOError(f"short download ({st['written']} of {p['size']} bytes)")
+                break
+            except Exception as ex:
+                msg = (f"Telegram->server download of {p['name']} failed at {st['written'] >> 20}/{p['size'] >> 20} MB "
+                       f"(attempt {attempt}/{DL_ATTEMPTS}): {_exs(ex)}")
+                print(f"[rclone_restore] {msg}", flush=True)
+                token_manager.restore_note(tok, msg)
+                if attempt >= DL_ATTEMPTS:
+                    raise IOError(msg)
+                time.sleep(min(20, 3 * attempt))
+            finally:
+                if agen is not None:
+                    try: tg(_stream_close(agen), timeout=10)
+                    except Exception: pass
         os.replace(st["tmp"], st["final"])
         st["ok"] = True
         token_manager.set_disk_path(tok, fname, p["name"], st["final"])
-        print(f"[rclone_restore] part '{p['name']}' pulled from Telegram to disk", flush=True)
+        print(f"[rclone_restore] part '{p['name']}' pulled from Telegram to disk ({time.time() - t0:.0f}s)", flush=True)
     except Exception as ex:
-        st["err"] = f"{type(ex).__name__}: {ex}"
+        st["err"] = str(ex) if isinstance(ex, IOError) and str(ex) else _exs(ex)
         print(f"[rclone_restore] part '{p['name']}' download failed: {st['err']}", flush=True)
         try: os.unlink(st["tmp"])
         except OSError: pass
@@ -5457,7 +5490,7 @@ def _start_part_download(tok, fname, p):
     key = (tok, p["name"])
     with _DLS_LOCK:
         st = _DLS.get(key)
-        if st and (not st["done"].is_set() or st["ok"]):          # running, or finished OK (file is on disk)
+        if st and (not st["done"].is_set() or (st["ok"] and os.path.exists(st["final"]))):   # running, or finished OK and still on disk
             return st
         d = os.path.join(token_manager.CACHE_DIR, tok)
         os.makedirs(d, exist_ok=True)
@@ -5493,8 +5526,8 @@ def _follow_part(st, lo, hi, on_done=None):
                     if not st["ok"]:
                         raise IOError(st["err"] or "download from Telegram failed")
                     break
-                if time.time() - st["ts"] > 240:
-                    raise IOError("Telegram download stalled")
+                if time.time() - st["ts"] > 300:
+                    raise IOError("Telegram download stalled (no data from Telegram for 300 s)")
                 time.sleep(0.15)
                 continue
             if fh is None:
@@ -5507,6 +5540,8 @@ def _follow_part(st, lo, hi, on_done=None):
                 if fh is None:                                # failed + cleaned up, or just renamed: re-evaluate
                     if st["done"].is_set() and not st["ok"]:
                         raise IOError(st["err"] or "download from Telegram failed")
+                    if st["done"].is_set() and not os.path.exists(st["final"]):
+                        raise IOError("cached part was removed from the server disk while streaming")
                     time.sleep(0.1)
                     continue
             fh.seek(pos)
@@ -5543,7 +5578,10 @@ def _direct_part_stream(p, lo, hi):
         except Exception: pass
 
 def _stream_parts(tok, e, start, end):
-    """Yield bytes [start, end] of the backup = parts glued together in order (exact original bytes)."""
+    """Yield bytes [start, end] of the backup = parts glued together in order (exact original bytes).
+    Part on server disk -> read it. Not on disk -> make room (LRU: oldest synced cache files are deleted once the
+    13 GB cap / real disk is full), pull it from Telegram to disk and stream while it downloads. No room at all ->
+    pass Telegram's bytes straight through."""
     pos, parts = 0, e["parts"]
     for i, p in enumerate(parts):
         psz = p["size"]
@@ -5555,20 +5593,55 @@ def _stream_parts(tok, e, start, end):
         lo, hi = max(0, start - pos), min(psz - 1, end - pos)
         path = _local_part(p)
         if path:
-            yield from _read_file_range(path, lo, hi)
+            token_manager.restore_progress(tok, pos + lo, part=i + 1, source="server disk")
+            token_manager.pin(path); token_manager.touch(path)
+            try:
+                yield from _read_file_range(path, lo, hi)
+            finally:
+                token_manager.unpin(path)
         else:
             if not p.get("tg_msg_id"):
                 raise FileNotFoundError("part not on disk and not on Telegram")
             nxt = parts[i + 1] if i + 1 < len(parts) and pos + psz <= end else None
-            if _disk_free() >= psz + (256 << 20):
+            if token_manager.ensure_room(psz):
+                token_manager.restore_progress(tok, pos + lo, part=i + 1, source="Telegram -> server disk")
                 st = _start_part_download(tok, e["filename"], p)
-                def _prefetch(nxt=nxt, psz=psz):          # while this part is being sent, fetch the next one
-                    if nxt and not _local_part(nxt) and nxt.get("tg_msg_id") and _disk_free() >= nxt["size"] + (512 << 20):
+                token_manager.pin(st["final"]); token_manager.pin(st["tmp"])
+                def _prefetch(nxt=nxt, psz=psz):          # while this part is being sent, fetch the next one (only if it fits WITHOUT evicting)
+                    if nxt and not _local_part(nxt) and nxt.get("tg_msg_id") and token_manager.ensure_room(nxt["size"], min_free=512 << 20, evict=False):
                         _start_part_download(tok, e["filename"], nxt)
-                yield from _follow_part(st, lo, hi, on_done=_prefetch)
+                try:
+                    yield from _follow_part(st, lo, hi, on_done=_prefetch)
+                finally:
+                    token_manager.unpin(st["final"]); token_manager.unpin(st["tmp"])
+                    token_manager.touch(st["final"])
             else:
+                token_manager.restore_note(tok, f"part {i + 1}/{len(parts)} ({psz >> 20} MB) does not fit on the server disk even after "
+                                                f"deleting old cache - streaming it directly from Telegram", persist=False)
+                token_manager.restore_progress(tok, pos + lo, part=i + 1, source="Telegram direct (no disk room)")
                 yield from _direct_part_stream(p, lo, hi)
         pos += psz
+
+def _tracked_restore(tok, e, start, end, total):
+    """_stream_parts + live status for the token (running / ok / failed / interrupted)."""
+    sent = start
+    try:
+        for chunk in _stream_parts(tok, e, start, end):
+            sent += len(chunk)
+            token_manager.restore_progress(tok, sent)
+            yield chunk
+        if end >= total - 1:
+            token_manager.restore_done(tok, f"restore finished OK: {e['filename']} ({total >> 20} MB)")
+        else:
+            token_manager.restore_note(tok, f"range {start >> 20}-{end >> 20} MB sent", persist=False)
+    except GeneratorExit:
+        token_manager.restore_interrupted(tok, sent)
+        raise
+    except Exception as ex:
+        msg = f"restore FAILED at {sent >> 20}/{total >> 20} MB: {str(ex) if isinstance(ex, IOError) and str(ex) else _exs(ex)}"
+        print(f"[rclone_restore] '{e['filename']}' {msg}", flush=True)
+        token_manager.restore_fail(tok, msg)
+        raise
 
 @app.route("/hapi/rclone/restore/<token_str>", methods=["GET"])
 @app.route("/hapi/rclone/restore", methods=["GET"])
@@ -5581,15 +5654,20 @@ def hapi_rclone_restore(token_str=None):
         want = None
     e = token_manager.get_backup(tok_info["token"], want)
     if not e:
-        return jsonify({"ok": False, "msg": "backup not found" if want else "no backup found for this token"}), 404
+        msg = "backup not found" if want else "no backup found for this token"
+        token_manager.restore_note(tok_info["token"], f"restore request rejected: {msg}", status="failed")
+        return jsonify({"ok": False, "msg": msg}), 404
     need_tg = False
     for p in e["parts"]:                                  # fail early (before any bytes are sent)
         if not _local_part(p):
             if not p.get("tg_msg_id"):
-                return jsonify({"ok": False, "msg": "this backup was never synced to Telegram and its disk copy is gone "
-                                                    "(server restarted before the sync finished)"}), 404
+                msg = ("this backup was never synced to Telegram and its disk copy is gone "
+                       "(server restarted before the sync finished)")
+                token_manager.restore_fail(tok_info["token"], f"{e['filename']}: {msg}")
+                return jsonify({"ok": False, "msg": msg}), 404
             need_tg = True
     if need_tg and not _tg_ready.is_set():                # right after a restart: Telegram client still connecting
+        token_manager.restore_note(tok_info["token"], "restore waiting: server is starting up, Telegram client not connected yet (client retries)", persist=False)
         return jsonify({"ok": False, "msg": "server is starting up, retry in a few seconds"}), 503, {"Retry-After": "10"}
 
     total = int(e["size"])
@@ -5612,8 +5690,46 @@ def hapi_rclone_restore(token_str=None):
     if status == 206:
         hdr["Content-Range"] = f"bytes {start}-{end}/{total}"
     print(f"[rclone_restore] '{tok_info['name']}' {e['filename']} bytes {start}-{end} ({len(e['parts'])} part(s))", flush=True)
-    return Response(stream_with_context(_stream_parts(tok_info["token"], e, start, end)), status=status,
+    token_manager.restore_begin(tok_info["token"], e["filename"], total, start=start, parts=len(e["parts"]))
+    return Response(stream_with_context(_tracked_restore(tok_info["token"], e, start, end, total)), status=status,
                     mimetype="application/octet-stream", headers=hdr)
+
+@app.route("/hapi/rclone/report", methods=["POST"])
+def hapi_rclone_report():
+    """The tgbak client / hermes report what happened on THEIR side (unpack failed, no space, ...). Shown in the bot."""
+    tok_info = token_manager.get_token(_extract_request_token())
+    if not tok_info:
+        return _bad_token()
+    d = request.get_json(silent=True) or {}
+    status = {"failed": "failed", "ok": "ok", "info": None}.get(str(d.get("status", "info")).lower())
+    msg = str(d.get("msg") or "")[:400]
+    who = str(d.get("who") or "client")[:30]
+    if status == "failed":
+        token_manager.restore_fail(tok_info["token"], f"[{who}] {msg}")
+    elif status == "ok":
+        token_manager.restore_done(tok_info["token"], f"[{who}] {msg or 'restore finished OK'}")
+    else:
+        token_manager.restore_note(tok_info["token"], f"[{who}] {msg}")
+    return jsonify({"ok": True})
+
+def debug_snapshot():
+    """Plain dict for the /log bundle (no secrets)."""
+    used, nfiles = token_manager.cache_usage()
+    try:
+        du = shutil.disk_usage(token_manager.CACHE_DIR)
+        disk = {"total_gb": round(du.total / 1e9, 2), "free_gb": round(du.free / 1e9, 2)}
+    except OSError:
+        disk = {}
+    dls = []
+    with _DLS_LOCK:
+        for (tk, name), st in _DLS.items():
+            dls.append({"part": name, "written_mb": st["written"] >> 20, "size_mb": st["size"] >> 20,
+                        "done": st["done"].is_set(), "ok": st["ok"], "err": st["err"],
+                        "idle_s": int(time.time() - st["ts"])})
+    return {"telegram_ready": _tg_ready.is_set(), "indexer": dict(_index_status), "disk": disk,
+            "cache_mb": used >> 20, "cache_files": nfiles,
+            "cache_cap_gb": os.environ.get("TOKEN_DISK_GB", "13"),
+            "downloads": dls, "uploads_in_progress": len(_UPLOADS)}
 
 @app.route("/hapi/rclone/client", methods=["GET"])
 def hapi_rclone_client():

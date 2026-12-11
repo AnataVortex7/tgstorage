@@ -13,6 +13,12 @@ A tiny path router sends each web request to the right half (no URL clashes, sep
 """
 import os, sys, signal
 
+try:                                   # keep a rotating, secret-free copy of the log for the bot's /log command
+    import logbuf
+    logbuf.install()
+except Exception as _e:                # logging must never stop the server
+    print(f"[log] logbuf not active: {_e}", flush=True)
+
 
 def _alias(a, b):
     va, vb = os.environ.get(a, "").strip(), os.environ.get(b, "").strip()

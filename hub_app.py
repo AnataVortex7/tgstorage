@@ -413,6 +413,38 @@ def _fmt_bytes(n):
 def _bk_status(b):
     return '✅ TG' if b.get('tg_synced') else ('❌ lost' if b.get('tg_lost') else '⏳ sync')
 
+def _ago(t):
+    d = int(time.time() - (t or 0))
+    return f"{d} sec" if d < 90 else (f"{d // 60} min" if d < 5400 else f"{d // 3600} तास")
+
+def _restore_state(t):
+    """(icon, short text) for a token's restore: running / ok / failed / stuck. Shown in /tokens and the token card."""
+    r = t.get('restore') or {}
+    st = r.get('status')
+    if not st or st == 'idle':
+        return '', ''
+    sent, total = r.get('sent', 0), r.get('total', 0)
+    prog = f"{_fmt_bytes(sent)} / {_fmt_bytes(total)}" if total else ''
+    idle = time.time() - r.get('updated', 0)
+    if st == 'ok':
+        return '✅', f"Restore OK ({_fmt_bytes(total)}) · {_ago(r.get('finished') or r.get('updated'))} पूर्वी"
+    if st == 'failed':
+        return '❌', f"Restore FAILED: {r.get('error') or 'अज्ञात error'}"
+    if st in ('running', 'interrupted') and idle > 120:
+        return '⚠️', f"Restore अडकला आहे? {_ago(r.get('updated'))} पासून data नाही ({prog})"
+    if st == 'interrupted':
+        return '🔁', f"Client चं connection तुटलं, पुन्हा जुळण्याची वाट ({prog})"
+    return '⏳', f"Restore चालू आहे · {prog} · part {r.get('part') or '-'}/{r.get('parts', '-')} · {r.get('source') or ''}"
+
+def _restore_history_text(t, n=15):
+    r = t.get('restore') or {}
+    if not r.get('history'):
+        return 'अजून restore request आली नाही.'
+    out = []
+    for h in r['history'][-n:]:
+        out.append(f"{time.strftime('%d %b %H:%M:%S', time.localtime(h['t']))} [{h['s']}] {h['m']}")
+    return '\n'.join(out)
+
 def tk_list_view():
     toks = sorted(token_manager.list_tokens(), key=lambda t: t['name'].lower())
     mongo = token_manager.storage_mode() == 'mongo'
@@ -421,7 +453,8 @@ def tk_list_view():
     for t in toks:
         lb = t.get('last_backup')
         lines.append(f"• <b>{esc(t['name'])}</b> — limit {_fmt_mb(t['limit_mb'])} · {len(t['backups'])} backups"
-                     + (f" · शेवटचा {_bk_status(lb)}" if lb else ''))
+                     + (f" · शेवटचा {_bk_status(lb)}" if lb else '')
+                     + (lambda ic: f" · restore {ic}" if ic else '')(_restore_state(t)[0]))
         rows.append([{'text': f"🔑 {t['name']}", 'callback_data': f"kv:{t['token']}"}])
     if not toks:
         lines.append('अजून एकही token नाही. खालचं <b>➕ नवा Token</b> दाबा.')
@@ -443,8 +476,14 @@ def tk_view(tok):
                      f"{time.strftime('%d %b %H:%M', time.localtime(b['timestamp']))}")
     if len(t['backups']) > 5:
         lines.append(f"… आणि {len(t['backups']) - 5} जुने")
+    ic, txt = _restore_state(t)
+    if ic:
+        lines += ['', f"🔄 <b>Restore:</b> {ic} {esc(txt)}"]
+        for h in (t.get('restore') or {}).get('history', [])[-3:]:
+            lines.append(f"   <i>{time.strftime('%H:%M:%S', time.localtime(h['t']))} {esc(h['m'])[:160]}</i>")
     kb = {'inline_keyboard': [
-        [{'text': '📖 Guide + commands', 'callback_data': f'kg:{tok}'}],
+        [{'text': '📖 Guide + commands', 'callback_data': f'kg:{tok}'},
+         {'text': '📜 Restore log', 'callback_data': f'kq:{tok}'}],
         [{'text': '⚙️ Limit:', 'callback_data': f'kv:{tok}'},
          {'text': '2 GB', 'callback_data': f'ks:{tok}:2048'},
          {'text': '10 GB', 'callback_data': f'ks:{tok}:10240'},
@@ -474,6 +513,13 @@ def tk_callback(uid, chat, mid, parts, ans):
         ans(); show(chat, mid, *tk_view(arg)); return True
     if kind == 'kg':
         ans('✅ Guide पाठवतोय'); _send_token_guide(chat, t); return True
+    if kind == 'kq':
+        ans()
+        ic, txt = _restore_state(t)
+        tg('sendMessage', chat_id=chat, parse_mode='HTML', text=(
+            f"📜 <b>{esc(t['name'])} — restore log</b>\n{ic} {esc(txt) if ic else 'अजून restore झाला नाही'}\n\n"
+            f"<pre>{esc(_restore_history_text(t))[:3300]}</pre>\nसगळे server logs: /log"))
+        return True
     if kind == 'ks':
         mb = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
         if not mb:
@@ -553,7 +599,7 @@ def on_callback(cbid, uid, chat, mid, data):
         ans('🔑 2FA code लागतो')
         tg('sendMessage', chat_id=chat, text='🔑 सुरक्षेसाठी Authenticator app मधला 6 अंकी code पाठवा.\nरद्द: /cancel')
         return
-    if kind in ('kl', 'kn', 'kv', 'kg', 'ks', 'kc', 'kx', 'ky', 'kr', 'kz') and tk_callback(uid, chat, mid, parts, ans):
+    if kind in ('kl', 'kn', 'kv', 'kg', 'kq', 'ks', 'kc', 'kx', 'ky', 'kr', 'kz') and tk_callback(uid, chat, mid, parts, ans):
         return
     if kind == 'rgl':
         ans(); t, kb = rg_list_view(); show(chat, mid, t, kb); return
@@ -854,7 +900,9 @@ def token_cmd(chat, text):
                 sz_mb = lb["size"] // 1048576
                 synced = "✅ TG Synced" if lb.get("tg_synced") else ("❌ file गेली, sync झाला नाही" if lb.get("tg_lost") else "⏳ Sync pending")
                 status_str = f"📦 {esc(lb['filename'])} ({sz_mb} MB) · {synced} · एकूण {len(t['backups'])} backups"
-            lines.append(f"• <b>{esc(t['name'])}</b> (Limit: {t['limit_mb']} MB)\n  🔑 <code>{t['token']}</code>\n  {status_str}\n")
+            ic, rtxt = _restore_state(t)
+            rline = f"\n  🔄 {ic} {esc(rtxt)}" if ic else ""
+            lines.append(f"• <b>{esc(t['name'])}</b> (Limit: {t['limit_mb']} MB)\n  🔑 <code>{t['token']}</code>\n  {status_str}{rline}\n")
         buf = ""
         for ln in lines:                                  # Telegram limit 4096 chars per message
             if len(buf) + len(ln) > 3800:
@@ -892,7 +940,62 @@ def token_cmd(chat, text):
         else:
             tg("sendMessage", chat_id=chat, text=f"❌ '{esc(arg)}' सापडला नाही.", parse_mode="HTML")
 
+def _send_document(chat, path, caption=''):
+    """Bot API sendDocument (multipart). Returns True on success."""
+    boundary = secrets.token_hex(12)
+    with open(path, 'rb') as f:
+        data = f.read()
+    def field(n, v):
+        return (f'--{boundary}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n{v}\r\n').encode()
+    body = (field('chat_id', chat) + (field('caption', caption[:900]) if caption else b'') +
+            f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{os.path.basename(path)}"\r\n'
+            f'Content-Type: application/octet-stream\r\n\r\n'.encode() + data + f'\r\n--{boundary}--\r\n'.encode())
+    for attempt in range(2):
+        try:
+            c = _conn(180)
+            c.request('POST', f'/bot{TG_TOKEN}/sendDocument', body=body,
+                      headers={'Content-Type': f'multipart/form-data; boundary={boundary}', 'Connection': 'keep-alive'})
+            r = c.getresponse()
+            raw = r.read()
+            if r.status == 200:
+                return True
+            print(f'sendDocument failed: HTTP {r.status} {raw[:200]!r}', flush=True)
+            return False
+        except Exception as e:
+            _drop()
+            print(f'sendDocument error: {e}', flush=True)
+            time.sleep(1)
+    return False
+
+def log_cmd(chat, text):
+    """/log            -> zip: server logs + restore history of every token + system snapshot (secrets removed)
+       /log txt        -> the same as ONE .txt file (last part of the log)
+       /log <name>     -> same zip, restore section only for tokens whose name contains <name>   (add 'txt' for a txt)"""
+    import logbuf
+    args = text.split()[1:]
+    want_txt = any(a.lower() == 'txt' for a in args)
+    only = ' '.join(a for a in args if a.lower() != 'txt') or None
+    tg('sendMessage', chat_id=chat, text='⏳ Logs गोळा करतोय…')
+    try:
+        snap = STORAGE.debug_snapshot() if STORAGE is not None and hasattr(STORAGE, 'debug_snapshot') else None
+    except Exception as e:
+        snap = {'snapshot_error': f'{type(e).__name__}: {e}'}
+    try:
+        path = logbuf.build_txt(snap, only) if want_txt else logbuf.build_zip(snap, only)
+    except Exception as e:
+        tg('sendMessage', chat_id=chat, text=f'❌ Log बनवता आला नाही: {type(e).__name__}: {e}')
+        return
+    try:
+        ok = _send_document(chat, path, f"📜 tgstorage logs{' · ' + only if only else ''} (secrets काढलेले)")
+        if not ok:
+            tg('sendMessage', chat_id=chat, text='❌ Log file पाठवता आली नाही (Telegram upload fail) — परत /log करा.')
+    finally:
+        try: os.unlink(path)
+        except OSError: pass
+
 def on_message(uid, chat, text, mid=None):
+    if text.split(' ', 1)[0].split('@')[0].lower() == '/log':
+        log_cmd(chat, text); return
     if text.split(' ', 1)[0].split('@')[0].lower() in ('/token', '/newtoken', '/addtoken', '/setlimit', '/listtokens', '/tokens', '/revoketoken', '/deltoken', '/rotatetoken', '/refreshtoken', '/tokenhelp', '/tokenguide'):
         token_cmd(chat, text); return
 
@@ -1304,7 +1407,7 @@ def sb_view():
             [{'text': '🔄 Refresh', 'callback_data': 'sb'}],
             back]
     return ('📦 <b>Storage — Backup Browser</b>\n\n' + esc(txt) +
-            '\n\nCommands: /userlogin /userlogout /usercancel /unblock /status'), {'inline_keyboard': rows}
+            '\n\nCommands: /userlogin /userlogout /usercancel /unblock /status /log'), {'inline_keyboard': rows}
 
 def admins_view(me):
     lines, rows = ['👥 <b>Admins</b>', ''], []

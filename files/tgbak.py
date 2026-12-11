@@ -69,6 +69,22 @@ def human(n):
         n /= 1024
 
 
+def report(status, msg, who="client"):
+    """Tell the server what happened on OUR side - it shows up in the bot (token -> Restore) and in /log. Never raises."""
+    try:
+        url, tok = cfg()
+        body = json.dumps({"status": status, "msg": str(msg)[:400], "who": who}).encode()
+        with req("POST", "/hapi/rclone/report", tok, url, body, {"Content-Type": "application/json"}, timeout=15):
+            pass
+    except BaseException:
+        pass
+
+
+def die(url, tok, msg):
+    report("failed", msg)
+    sys.exit(msg)
+
+
 def read_full(stream, n):
     buf = b""
     while len(buf) < n:
@@ -211,7 +227,7 @@ def cmd_restore(a):
     for attempt in range(60):
         try:
             hdr = {"Range": f"bytes={got}-"} if got else {}
-            with req("GET", "/hapi/rclone/restore" + q, tok, url, None, hdr, timeout=900) as r:
+            with req("GET", "/hapi/rclone/restore" + q, tok, url, None, hdr, timeout=int(os.environ.get("TGBAK_READ_TIMEOUT", "120"))) as r:
                 if total is None:
                     total = int(r.headers["Content-Length"])
                     want = r.headers.get("X-Backup-SHA256", "")
@@ -224,10 +240,10 @@ def cmd_restore(a):
                         fh = open(tmp, "wb")
                     print(f"restoring {disp} ({human(total)}, {r.headers.get('X-Backup-Parts', '1')} part(s))", file=sys.stderr)
                 while True:
-                    b = r.read(1 << 20)
+                    b = r.read1(1 << 20) if hasattr(r, "read1") else r.read(1 << 20)   # whatever has arrived - a stalled server must not hide the bytes we got
                     if not b:
                         break
-                    fh.write(b); sha.update(b); got += len(b)
+                    fh.write(b); fh.flush(); sha.update(b); got += len(b)
                     print(f"\r  {human(got)} / {human(total)}", end="", file=sys.stderr, flush=True)
             if got >= total:
                 break
@@ -237,20 +253,24 @@ def cmd_restore(a):
             except Exception:
                 msg = e.code
             if e.code < 500 and e.code != 416:
-                sys.exit(f"\nrestore failed: {msg}")
+                die(url, tok, f"restore failed: {msg}")
             if e.code == 503:
                 print(f"\n  server is warming up, retrying… ({msg})", file=sys.stderr)
             time.sleep(min(30, 3 * (attempt + 1)))
-        except Exception:
+        except Exception as ex:
+            print(f"\n  connection problem at {human(got)}: {type(ex).__name__}: {ex or 'no data from server (timeout)'} - "
+                  f"retry {attempt + 1}/60", file=sys.stderr)
+            if attempt in (4, 14, 29):
+                report("info", f"{attempt + 1} connection problems in a row at {human(got)} ({type(ex).__name__}: {ex or 'timeout'})")
             time.sleep(min(30, 3 * (attempt + 1)))        # connection dropped → resume from `got`
     print(file=sys.stderr)
     if total is None or got < total:
-        sys.exit("restore incomplete")
+        die(url, tok, f"restore incomplete: got {human(got)} of {human(total) if total else '?'} after 60 attempts")
     if not a.stdout:
         fh.close()
     ok = (not want) or sha.hexdigest() == want
     if not ok:
-        sys.exit(f"❌ SHA-256 MISMATCH (got {sha.hexdigest()}, expected {want}) — file kept as {tmp or 'stdout'}")
+        die(url, tok, f"SHA-256 MISMATCH (got {sha.hexdigest()[:16]}…, expected {want[:16]}…)")
     if not a.stdout:
         os.replace(tmp, out)
     print(f"✅ restored {'to ' + out if out else ''} · sha256 verified {sha.hexdigest()}", file=sys.stderr)
@@ -263,6 +283,8 @@ def main():
     x = s.add_parser("backup"); x.add_argument("path"); x.add_argument("--name"); x.add_argument("--no-wait", action="store_true")
     x.add_argument("--wait-min", type=int, default=120); x.set_defaults(f=cmd_backup)
     x = s.add_parser("list"); x.set_defaults(f=cmd_list)
+    x = s.add_parser("report"); x.add_argument("status"); x.add_argument("msg"); x.add_argument("--who", default="client")
+    x.set_defaults(f=lambda a: report(a.status, a.msg, a.who))
     x = s.add_parser("restore"); x.add_argument("file", nargs="?"); x.add_argument("-o", "--output")
     x.add_argument("--stdout", action="store_true"); x.set_defaults(f=cmd_restore)
     a = p.parse_args()
