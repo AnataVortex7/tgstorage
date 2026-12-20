@@ -67,7 +67,7 @@ PORT = int(os.environ.get("PORT") or os.environ.get("APP_PORT") or "8080")
 HUB_PATH = "/" + os.environ.get("HUB_PATH", "/hub").strip("/")
 UPSTREAM_URL = os.environ.get("UPSTREAM_URL", "").strip().rstrip("/")
 UPSTREAM_PORT = int(os.environ.get("UPSTREAM_PORT", "0") or "0")  # 0 = auto free port
-ADMIN_PASSWORD = os.environ.get("PASSWORD", "ChangeMe_StrongHubPass!2026")
+ADMIN_PASSWORD = (os.environ.get("PASSWORD") or "ChangeMe_StrongHubPass!2026").strip()
 HUB_DB_PATH = os.environ.get("HUB_DB_PATH", "hub_state.db")
 HUB_AUTO_TOKEN = os.environ.get("HUB_TOKEN", "").strip()
 
@@ -1108,7 +1108,7 @@ class HubHandler(BaseHTTPRequestHandler):
             if locked > 0:
                 return self._send_json(429, {"error": f"Too many attempts. Locked for {locked}s."})
 
-            pw = str(body.get("password", ""))
+            pw = str(body.get("password", "")).strip()
             if not _verify_password(pw):
                 time.sleep(1.2)
                 lock_sec = RATE_LIMITER.record_failure(ip)
@@ -1273,8 +1273,10 @@ def main() -> None:
     elif args.upstream:
         UPSTREAM_URL = args.upstream.rstrip("/")
 
-    if ADMIN_PASSWORD == "ChangeMe_StrongHubPass!2026":
-        sys.stderr.write("[central_hub WARNING] Using default PASSWORD! Set PASSWORD env var in production.\n")
+    if os.environ.get("PASSWORD", "").strip():
+        sys.stderr.write(f"[central_hub] Auth: PASSWORD loaded from ENV (length={len(ADMIN_PASSWORD)})\n")
+    else:
+        sys.stderr.write("[central_hub WARNING] PASSWORD env not set — using default PASSWORD!\n")
 
     servers: List[ThreadingHTTPServer] = []
     bound_ports: List[int] = []
