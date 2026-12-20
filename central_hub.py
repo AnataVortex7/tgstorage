@@ -1188,12 +1188,45 @@ def main() -> None:
                     return
             time.sleep(1.0)
 
+    def _prepare_waitress_guard(public_port: int, internal_port: int, env: Dict[str, str]) -> None:
+        """Prevents waitress multi-port apps (e.g. listen='...:PORT ...:8080 ...:8000') from leaking sockets on public_port."""
+        try:
+            guard_dir = os.path.join(os.path.dirname(os.path.abspath(HUB_DB_PATH)) or "/tmp", ".hub_pyguard")
+            os.makedirs(guard_dir, exist_ok=True)
+            guard_code = (
+                "import os\n"
+                "try:\n"
+                "    import waitress, waitress.server\n"
+                "    _orig = waitress.create_server\n"
+                "    _pub = ':' + os.environ.get('_HUB_PUBLIC_PORT', '')\n"
+                "    _int = os.environ.get('_HUB_INTERNAL_PORT', '')\n"
+                "    def _patched(app, **kw):\n"
+                "        ls = kw.get('listen')\n"
+                "        if isinstance(ls, str) and _pub != ':':\n"
+                "            parts = [x for x in ls.split() if not x.endswith(_pub)]\n"
+                "            kw['listen'] = ' '.join(parts) if parts else f'0.0.0.0:{_int}'\n"
+                "        return _orig(app, **kw)\n"
+                "    waitress.create_server = _patched\n"
+                "    waitress.server.create_server = _patched\n"
+                "except Exception:\n"
+                "    pass\n"
+            )
+            with open(os.path.join(guard_dir, "sitecustomize.py"), "w", encoding="utf-8") as f:
+                f.write(guard_code)
+            env["_HUB_PUBLIC_PORT"] = str(public_port)
+            env["_HUB_INTERNAL_PORT"] = str(internal_port)
+            prev_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{guard_dir}:{prev_pp}" if prev_pp else guard_dir
+        except Exception:
+            pass
+
     child_proc: Optional[subprocess.Popen] = None
     if args.exec_cmd:
         target_port = UPSTREAM_PORT if (UPSTREAM_PORT > 0 and UPSTREAM_PORT != PORT) else _pick_free_port(PORT)
         child_env = dict(os.environ)
         for k in ("PORT", "APP_PORT", "SERVER_PORT", "FLASK_RUN_PORT"):
             child_env[k] = str(target_port)
+        _prepare_waitress_guard(PORT, target_port, child_env)
         if not UPSTREAM_URL:
             UPSTREAM_URL = f"http://127.0.0.1:{target_port}"
         sys.stderr.write(f"[central_hub] Starting existing app on auto internal PORT={target_port}: {args.exec_cmd}\n")
