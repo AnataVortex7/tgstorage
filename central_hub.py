@@ -94,7 +94,7 @@ SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", "43200"))
 MAX_LOGIN_ATTEMPTS = int(os.environ.get("MAX_LOGIN_ATTEMPTS", "5"))
 LOCKOUT_SECONDS = int(os.environ.get("LOCKOUT_SECONDS", "900"))
 FORCE_SECURE_COOKIE = os.environ.get("FORCE_SECURE_COOKIE", "0") == "1"
-MAX_BODY_BYTES = int(os.environ.get("HUB_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
+MAX_BODY_BYTES = int(os.environ.get("HUB_MAX_BODY_BYTES", str(25 * 1024 * 1024)))
 PROXY_TIMEOUT = float(os.environ.get("HUB_PROXY_TIMEOUT", "600"))
 
 _HOP_BY_HOP = {
@@ -382,14 +382,17 @@ class HubStore:
                 """,
                 (task_id, agent_id, action, json.dumps(task_obj), now),
             )
-            if save_sync and action == "write_file" and payload.get("path"):
+            if save_sync and action in ("write_file", "upload_and_run") and payload.get("path"):
+                cval = str(payload.get("content", ""))
+                if payload.get("encoding") == "base64" and not cval.startswith("__B64__:"):
+                    cval = "__B64__:" + cval
                 conn.execute(
                     """
                     INSERT INTO sync_files (agent_id, path, content, updated_at)
                     VALUES (?,?,?,?)
                     ON CONFLICT(agent_id, path) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at
                     """,
-                    (agent_id, str(payload["path"]), str(payload.get("content", "")), now),
+                    (agent_id, str(payload["path"]), cval, now),
                 )
         return task_id
 
@@ -629,6 +632,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <div class="tabs">
         <button class="tab active" onclick="showTab('cmd',this)">Run Script / Cmd</button>
+        <button class="tab" onclick="showTab('upload',this)">Upload File (Run / Replace)</button>
         <button class="tab" onclick="showTab('files',this)">Live File Editor</button>
         <button class="tab" onclick="showTab('bg',this)">Background Workers</button>
       </div>
@@ -650,8 +654,58 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             </div>
           </div>
         </div>
+        <div class="row" style="margin-bottom:6px">
+          <span class="muted">Script / Command</span>
+          <div class="row">
+            <button type="button" onclick="boxSelect('codeInput')">Select All</button>
+            <button type="button" onclick="boxCopy('codeInput',this)">Copy</button>
+            <button type="button" class="dan" onclick="boxClear('codeInput')">Clear</button>
+          </div>
+        </div>
         <textarea id="codeInput" placeholder="print('Hello from live agent!')"></textarea>
         <button class="pri" onclick="runCmdOrScript()">Execute Now</button>
+      </div>
+
+      <div id="tab-upload" class="panel" style="display:none">
+        <div class="muted" style="margin-bottom:8px">Select any file (.py, .js, .sh, .json, etc.) — its code loads below so you can review/edit the filename or code, then push or run directly (no agent update needed).</div>
+        <input type="file" id="upFile" onchange="onUploadPick()">
+        <div id="upInfo" class="muted" style="margin-bottom:8px"></div>
+        <div class="grid2">
+          <div>
+            <label class="muted">Save / Replace Path on Server</label>
+            <input id="upPath" placeholder="e.g. script.py or subfolder/app.py" oninput="this.dataset.auto='0'">
+          </div>
+          <div>
+            <label class="muted">Runtime (for Run) & Optional CWD</label>
+            <div class="grid2">
+              <select id="upRuntime">
+                <option value="auto">Auto-detect</option>
+                <option value="python">Python</option>
+                <option value="node">Node.js</option>
+                <option value="bash">Bash / sh</option>
+              </select>
+              <input id="upCwd" placeholder="cwd (optional)">
+            </div>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:6px">
+          <span class="muted">Uploaded File Code (Editable before Push / Run)</span>
+          <div class="row">
+            <button type="button" onclick="boxSelect('upCode')">Select All</button>
+            <button type="button" onclick="boxCopy('upCode',this)">Copy</button>
+            <button type="button" class="dan" onclick="boxClear('upCode')">Clear</button>
+          </div>
+        </div>
+        <textarea id="upCode" style="min-height:180px" placeholder="Select a file above to load its code here, or write directly..."></textarea>
+        <input id="upCustomCmd" placeholder="Optional custom run command (leave blank to auto-run saved file)">
+        <div class="row" style="flex-wrap:wrap;margin-top:6px">
+          <label class="muted"><input type="checkbox" id="upSync" style="width:auto;margin:0 6px 0 0">Save to Auto-Sync (persist across cloud restarts)</label>
+          <div class="row">
+            <button class="ok" onclick="uploadAction('save')">Save / Replace File</button>
+            <button class="pri" onclick="uploadAction('run')">Save & Run Now</button>
+            <button onclick="uploadAction('bg')">Save & Run Background</button>
+          </div>
+        </div>
       </div>
 
       <div id="tab-files" class="panel" style="display:none">
@@ -664,6 +718,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <input id="filePath" style="margin:0" placeholder="File path to read / edit / create">
           <button onclick="readFile()">Read</button>
           <button class="dan" onclick="deleteFile()">Delete</button>
+        </div>
+        <div class="row" style="margin-bottom:6px">
+          <span class="muted">File Content</span>
+          <div class="row">
+            <button type="button" onclick="boxSelect('fileContent')">Select All</button>
+            <button type="button" onclick="boxCopy('fileContent',this)">Copy</button>
+            <button type="button" class="dan" onclick="boxClear('fileContent')">Clear</button>
+          </div>
         </div>
         <textarea id="fileContent" placeholder="File content..."></textarea>
         <div class="row">
@@ -769,10 +831,117 @@ function deleteFile(){ const p=document.getElementById('filePath').value.trim();
 function startBg(){ sendTask({action:'exec_bg', name:document.getElementById('bgName').value.trim()||'worker', cmd:document.getElementById('bgCmd').value.trim()}); }
 function stopBg(){ sendTask({action:'stop_bg', name:document.getElementById('bgName').value.trim()}); }
 
+function boxSelect(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.disabled = false;
+  el.focus();
+  el.select();
+}
+async function boxCopy(id, btn) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  try {
+    await navigator.clipboard.writeText(el.value);
+    const old = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  } catch {
+    el.focus(); el.select(); document.execCommand('copy');
+  }
+}
+function boxClear(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (id === 'upCode') { _upBinaryB64 = null; const f = document.getElementById('upFile'); if (f) f.value = ''; }
+  el.disabled = false;
+  el.value = '';
+  el.focus();
+}
+
 function showTab(name, btn) {
-  ['cmd','files','bg'].forEach(t=>document.getElementById('tab-'+t).style.display=(t===name?'block':'none'));
+  ['cmd','upload','files','bg'].forEach(t=>document.getElementById('tab-'+t).style.display=(t===name?'block':'none'));
   document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
   btn.classList.add('active');
+}
+
+let _upBinaryB64 = null;
+
+function _detectRuntime(path) {
+  const lower = (path || '').toLowerCase();
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'node';
+  if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'bash';
+  return 'python';
+}
+
+function _isTextFile(name) {
+  return /\.(py|js|mjs|ts|sh|bash|json|txt|md|html|css|yml|yaml|toml|ini|cfg|env|xml|csv|sql|dockerfile)$/i.test(name);
+}
+
+function onUploadPick() {
+  const f = document.getElementById('upFile').files[0];
+  if (!f) return;
+  const pathEl = document.getElementById('upPath');
+  if (!pathEl.value.trim() || pathEl.dataset.auto === '1') {
+    pathEl.value = f.name;
+    pathEl.dataset.auto = '1';
+  }
+  const codeEl = document.getElementById('upCode');
+  const reader = new FileReader();
+  if (_isTextFile(f.name) || f.type.startsWith('text/')) {
+    _upBinaryB64 = null;
+    codeEl.disabled = false;
+    reader.onload = () => {
+      codeEl.value = String(reader.result || '');
+      document.getElementById('upInfo').textContent = `Loaded into editor: ${f.name} (${(f.size/1024).toFixed(1)} KB) — edit if needed, then Save or Run.`;
+    };
+    reader.readAsText(f);
+  } else {
+    reader.onload = () => {
+      _upBinaryB64 = String(reader.result || '').split(',')[1] || '';
+      codeEl.value = `[Binary file ready: ${f.name}, ${(f.size/1024).toFixed(1)} KB]`;
+      codeEl.disabled = true;
+      document.getElementById('upInfo').textContent = `Binary file loaded: ${f.name} (${(f.size/1024).toFixed(1)} KB)`;
+    };
+    reader.readAsDataURL(f);
+  }
+}
+
+async function uploadAction(mode) {
+  const targetPath = document.getElementById('upPath').value.trim();
+  const codeVal = document.getElementById('upCode').value;
+  if (!targetPath) { alert('Please enter a Save / Replace Path.'); return; }
+  if (!_upBinaryB64 && !codeVal && !confirm('File content is empty. Continue?')) return;
+
+  const saveSync = document.getElementById('upSync').checked;
+  const cwd = document.getElementById('upCwd').value.trim();
+  let runtime = document.getElementById('upRuntime').value;
+  if (runtime === 'auto') runtime = _detectRuntime(targetPath);
+  const customCmd = document.getElementById('upCustomCmd').value.trim();
+
+  // Step 1: Push file using ONLY existing hub_agent.py actions (zero agent changes needed!)
+  if (_upBinaryB64) {
+    const pyWrite = `import base64, pathlib\np = pathlib.Path(${JSON.stringify(targetPath)})\np.parent.mkdir(parents=True, exist_ok=True)\np.write_bytes(base64.b64decode(${JSON.stringify(_upBinaryB64)}))\nprint(f'Saved binary {p} ({p.stat().st_size} bytes)')`;
+    const p1 = {action: 'run_script', runtime: 'python', code: pyWrite};
+    if (cwd) p1.cwd = cwd;
+    await sendTask(p1, false);
+  } else {
+    await sendTask({action: 'write_file', path: targetPath, content: codeVal}, saveSync);
+  }
+
+  // Step 2: Run immediately (foreground or background) if requested
+  if (mode === 'run') {
+    const p2 = customCmd ? {action: 'run_cmd', cmd: customCmd} : {action: 'run_script', runtime, path: targetPath};
+    if (cwd) p2.cwd = cwd;
+    await sendTask(p2, false);
+  } else if (mode === 'bg') {
+    const bin = runtime === 'node' ? 'node' : (runtime === 'bash' ? 'sh' : 'python3');
+    const cmd = customCmd || `${bin} ${JSON.stringify(targetPath)}`;
+    const bgName = targetPath.split('/').pop().replace(/\.[^.]+$/, '') || 'worker';
+    const p2 = {action: 'exec_bg', name: bgName, cmd};
+    if (cwd) p2.cwd = cwd;
+    await sendTask(p2, false);
+  }
 }
 
 let lastReadTaskId = null;
