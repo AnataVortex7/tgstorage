@@ -1198,13 +1198,10 @@ def main() -> None:
                 "try:\n"
                 "    import waitress, waitress.server\n"
                 "    _orig = waitress.create_server\n"
-                "    _pub = ':' + os.environ.get('_HUB_PUBLIC_PORT', '')\n"
                 "    _int = os.environ.get('_HUB_INTERNAL_PORT', '')\n"
                 "    def _patched(app, **kw):\n"
-                "        ls = kw.get('listen')\n"
-                "        if isinstance(ls, str) and _pub != ':':\n"
-                "            parts = [x for x in ls.split() if not x.endswith(_pub)]\n"
-                "            kw['listen'] = ' '.join(parts) if parts else f'0.0.0.0:{_int}'\n"
+                "        if _int:\n"
+                "            kw['listen'] = f'0.0.0.0:{_int}'\n"
                 "        return _orig(app, **kw)\n"
                 "    waitress.create_server = _patched\n"
                 "    waitress.server.create_server = _patched\n"
@@ -1238,7 +1235,23 @@ def main() -> None:
     if ADMIN_PASSWORD == "ChangeMe_StrongHubPass!2026":
         sys.stderr.write("[central_hub WARNING] Using default PASSWORD! Set PASSWORD env var in production.\n")
 
-    server = ThreadingHTTPServer((HOST, PORT), HubHandler)
+    servers: List[ThreadingHTTPServer] = []
+    bound_ports: List[int] = []
+    listen_ports = [PORT]
+    if args.exec_cmd:
+        for extra_p in (8080, 8000):
+            if extra_p not in listen_ports:
+                listen_ports.append(extra_p)
+
+    for lp in listen_ports:
+        try:
+            srv = ThreadingHTTPServer((HOST, lp), HubHandler)
+            servers.append(srv)
+            bound_ports.append(lp)
+        except OSError as exc:
+            if lp == PORT:
+                raise
+            sys.stderr.write(f"[central_hub] Extra port {lp} skipped ({exc})\n")
 
     def _shutdown(signum: int, _frame: Any) -> None:
         if child_proc and child_proc.poll() is None:
@@ -1246,21 +1259,25 @@ def main() -> None:
                 child_proc.terminate()
             except Exception:
                 pass
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        for s in servers:
+            threading.Thread(target=s.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
     mode_info = f"Proxy -> {UPSTREAM_URL} | Hub UI at {HUB_PATH}" if UPSTREAM_URL else f"Standalone | Hub UI at / and {HUB_PATH}"
-    sys.stderr.write(f"[central_hub] Listening on http://{HOST}:{PORT} ({mode_info})\n")
+    sys.stderr.write(f"[central_hub] Listening on ports {bound_ports} ({mode_info})\n")
+    for extra_srv in servers[1:]:
+        threading.Thread(target=extra_srv.serve_forever, daemon=True).start()
     try:
-        server.serve_forever()
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         if child_proc and child_proc.poll() is None:
             child_proc.terminate()
-        server.server_close()
+        for s in servers:
+            s.server_close()
 
 
 if __name__ == "__main__":
