@@ -51,6 +51,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -94,7 +95,7 @@ MAX_LOGIN_ATTEMPTS = int(os.environ.get("MAX_LOGIN_ATTEMPTS", "5"))
 LOCKOUT_SECONDS = int(os.environ.get("LOCKOUT_SECONDS", "900"))
 FORCE_SECURE_COOKIE = os.environ.get("FORCE_SECURE_COOKIE", "0") == "1"
 MAX_BODY_BYTES = int(os.environ.get("HUB_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
-PROXY_TIMEOUT = float(os.environ.get("HUB_PROXY_TIMEOUT", "60"))
+PROXY_TIMEOUT = float(os.environ.get("HUB_PROXY_TIMEOUT", "600"))
 
 _HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -817,6 +818,11 @@ setInterval(refreshAll, 3000);
 </html>"""
 
 
+class HubHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 # ==============================================================================
 # HTTP REQUEST HANDLER (Hub + Streaming Zero-Overhead Reverse Proxy)
 # ==============================================================================
@@ -857,19 +863,51 @@ class HubHandler(BaseHTTPRequestHandler):
         port = u.port or (443 if u.scheme == "https" else 80)
 
         length = int(self.headers.get("Content-Length", "0") or 0)
-        body = self.rfile.read(length) if length > 0 else None
+        is_chunked_req = "chunked" in (self.headers.get("Transfer-Encoding", "").lower())
 
         fwd_headers: Dict[str, str] = {}
         for k, v in self.headers.items():
-            if k.lower() not in _HOP_BY_HOP:
+            kl = k.lower()
+            if kl not in _HOP_BY_HOP and kl != "host":
                 fwd_headers[k] = v
+        if self.headers.get("Host"):
+            fwd_headers["Host"] = self.headers["Host"]
         fwd_headers["X-Forwarded-For"] = self._client_ip()
         fwd_headers["X-Forwarded-Proto"] = "https" if self._is_https() else "http"
+        if is_chunked_req:
+            fwd_headers["Transfer-Encoding"] = "chunked"
 
         conn = conn_cls(u.hostname or "127.0.0.1", port, timeout=PROXY_TIMEOUT)
         headers_sent = False
         try:
-            conn.request(method, self.path, body=body, headers=fwd_headers)
+            conn.putrequest(method, self.path, skip_host=("Host" in fwd_headers), skip_accept_encoding=True)
+            for k, v in fwd_headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+
+            # Stream request body in 64KB chunks (supports multi-GB uploads with ~64KB RAM)
+            if is_chunked_req:
+                while True:
+                    size_line = self.rfile.readline()
+                    if not size_line:
+                        break
+                    chunk_size = int(size_line.strip().split(b";")[0], 16)
+                    if chunk_size == 0:
+                        self.rfile.readline()
+                        conn.send(b"0\r\n\r\n")
+                        break
+                    data = self.rfile.read(chunk_size)
+                    self.rfile.readline()
+                    conn.send(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+            elif length > 0:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+                    remaining -= len(chunk)
+
             resp = conn.getresponse()
             self.send_response(resp.status, resp.reason)
             for k, v in resp.getheaders():
@@ -877,12 +915,15 @@ class HubHandler(BaseHTTPRequestHandler):
                     self.send_header(k, v)
             self.end_headers()
             headers_sent = True
+
             if method != "HEAD" and resp.status not in (204, 304):
+                reader = getattr(resp, "read1", resp.read)
                 while True:
-                    chunk = resp.read(65536)
+                    chunk = reader(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
@@ -1191,7 +1232,7 @@ def main() -> None:
     def _prepare_waitress_guard(public_port: int, internal_port: int, env: Dict[str, str]) -> None:
         """Prevents waitress multi-port apps (e.g. listen='...:PORT ...:8080 ...:8000') from leaking sockets on public_port."""
         try:
-            guard_dir = os.path.join(os.path.dirname(os.path.abspath(HUB_DB_PATH)) or "/tmp", ".hub_pyguard")
+            guard_dir = os.path.join(tempfile.gettempdir(), ".hub_pyguard")
             os.makedirs(guard_dir, exist_ok=True)
             guard_code = (
                 "import os\n"
@@ -1245,7 +1286,7 @@ def main() -> None:
 
     for lp in listen_ports:
         try:
-            srv = ThreadingHTTPServer((HOST, lp), HubHandler)
+            srv = HubHTTPServer((HOST, lp), HubHandler)
             servers.append(srv)
             bound_ports.append(lp)
         except OSError as exc:
