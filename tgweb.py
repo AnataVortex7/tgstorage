@@ -98,6 +98,7 @@ _F = [None]
 
 from tgmanage import ApiError, ManageMixin, to_api_error, register as _register_manage_routes   # group/channel management engine
 from tgextra import ExtraMixin, register as _register_extra_routes                              # bot commands, mentions, inline bots, chat actions
+from tgpro import ProMixin, register as _register_pro_routes                                    # pro Telegram Web features (512MB RAM safe)
 
 
 def _pwrite(fd, data, offset):
@@ -523,7 +524,7 @@ def cache_cleanup():
 
 
 # ───────────────────────── Manager ─────────────────────────
-class Manager(ManageMixin, ExtraMixin):
+class Manager(ManageMixin, ExtraMixin, ProMixin):
     def __init__(self, db, notify):
         self.db, self.notify = db, notify
         self.acc, self.meta = db['tgacc'], db['meta']

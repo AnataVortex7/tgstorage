@@ -2537,8 +2537,9 @@ async function installPwaModal(){
 try:
     from tgmanage_ui import MANAGE_JS as _MANAGE_JS
     from tgextra_ui import EXTRA_JS as _EXTRA_JS         # "/" command menu, @mentions, inline bots, chat menu, join bar
+    from tgpro_ui import PRO_JS as _PRO_JS               # rich editor, stickers/GIFs, pro modals, shortcuts
     _head, _sep, _tail = UI_PAGE.rpartition('</script></body></html>')
     if _sep:
-        UI_PAGE = _head + '</script><script>' + _MANAGE_JS + '</script><script>' + _EXTRA_JS + '</script></body></html>' + _tail
+        UI_PAGE = _head + '</script><script>' + _MANAGE_JS + '</script><script>' + _EXTRA_JS + '</script><script>' + _PRO_JS + '</script></body></html>' + _tail
 except Exception as _e:                              # pragma: no cover
     print('tgmanage_ui not loaded:', _e)
