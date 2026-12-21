@@ -329,6 +329,70 @@ class ProMixin:
 
         raise ApiError(f'Unknown special message kind: {kind}')
 
+
+    async def pro_send_media_opts(self, aid, chat, file_bytes, filename, caption='',
+                                  spoiler=False, ttl_seconds=0, force_document=False,
+                                  invert_media=False, silent=False, reply_to=0):
+        if not file_bytes:
+            raise ApiError('Uploaded file is empty')
+        cl = self._cl(aid)
+        peer = await self._peer(aid, chat)
+        bio = io.BytesIO(file_bytes)
+        bio.name = filename or 'media.jpg'
+        up = await cl.upload_file(bio)
+        ext = str(filename or '').lower()
+        is_img = ext.endswith(('.jpg', '.jpeg', '.png', '.webp'))
+        is_vid = ext.endswith(('.mp4', '.mov', '.webm'))
+        if force_document or (not is_img and not is_vid):
+            mime = 'application/pdf' if ext.endswith('.pdf') else 'application/octet-stream'
+            mkw = {'file': up, 'mime_type': mime, 'attributes': [types.DocumentAttributeFilename(file_name=bio.name)]}
+            if spoiler:
+                mkw['spoiler'] = True
+            if ttl_seconds:
+                mkw['ttl_seconds'] = int(ttl_seconds)
+            try:
+                media = types.InputMediaUploadedDocument(**mkw)
+            except TypeError:
+                mkw.pop('spoiler', None); mkw.pop('ttl_seconds', None)
+                media = types.InputMediaUploadedDocument(**mkw)
+        elif is_img:
+            mkw = {'file': up}
+            if spoiler:
+                mkw['spoiler'] = True
+            if ttl_seconds:
+                mkw['ttl_seconds'] = int(ttl_seconds)
+            try:
+                media = types.InputMediaUploadedPhoto(**mkw)
+            except TypeError:
+                mkw.pop('spoiler', None); mkw.pop('ttl_seconds', None)
+                media = types.InputMediaUploadedPhoto(**mkw)
+        else:
+            mkw = {'file': up, 'mime_type': 'video/mp4', 'attributes': [types.DocumentAttributeFilename(file_name=bio.name)]}
+            if spoiler:
+                mkw['spoiler'] = True
+            if ttl_seconds:
+                mkw['ttl_seconds'] = int(ttl_seconds)
+            try:
+                media = types.InputMediaUploadedDocument(**mkw)
+            except TypeError:
+                mkw.pop('spoiler', None); mkw.pop('ttl_seconds', None)
+                media = types.InputMediaUploadedDocument(**mkw)
+        rkw = {'peer': peer, 'media': media, 'message': str(caption or '')[:1024], 'silent': bool(silent)}
+        if invert_media:
+            rkw['invert_media'] = True
+        if reply_to:
+            ir = getattr(types, 'InputReplyToMessage', None)
+            if ir:
+                rkw['reply_to'] = ir(reply_to_msg_id=int(reply_to))
+            else:
+                rkw['reply_to_msg_id'] = int(reply_to)
+        try:
+            await self._rq(aid, functions.messages.SendMediaRequest(**rkw), idem=False)
+        except TypeError:
+            rkw.pop('invert_media', None); rkw.pop('reply_to', None)
+            await self._rq(aid, functions.messages.SendMediaRequest(**rkw), idem=False)
+        return {'ok': True}
+
     async def pro_effects(self, aid):
         st = self._ps()
         c = st.get('effects')
@@ -1011,6 +1075,25 @@ def register(bp, api, get_m, _acc, _int, _json, jsonify, request):
         d = _json()
         return jsonify(call(get_m().pro_send_special(
             _acc(d), _int('chat', src=d), str(d.get('kind', '')), d.get('data') or {})))
+
+
+    @bp.post('/api/pro/send_media_opts')
+    @api
+    def pro_send_media_opts():
+        f = request.files.get('file')
+        if not f:
+            raise ApiError('Select a file to send')
+        raw = f.read()
+        return jsonify(call(get_m().pro_send_media_opts(
+            _acc(), _int('chat'), raw, f.filename or 'media.jpg',
+            caption=request.form.get('caption', ''),
+            spoiler=request.form.get('spoiler') in ('1', 'true', 'True'),
+            ttl_seconds=int(request.form.get('ttl_seconds') or 0),
+            force_document=request.form.get('force_document') in ('1', 'true', 'True'),
+            invert_media=request.form.get('invert_media') in ('1', 'true', 'True'),
+            silent=request.form.get('silent') in ('1', 'true', 'True'),
+            reply_to=int(request.form.get('reply_to') or 0),
+        ), 90))
 
     @bp.get('/api/pro/effects')
     @api

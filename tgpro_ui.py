@@ -10,6 +10,25 @@ PRO_JS = r'''
 /* ───────── 1. CSS for Pro Telegram Web UI ───────── */
 const st=document.createElement('style');
 st.textContent=`
+
+/* Layout & Channel Visibility Fixes (prevent buttons from hiding/clipping when channel files load) */
+#main{min-height:0!important;height:100%;overflow:hidden!important}
+#msgs{flex:1 1 0%!important;min-height:0!important;overflow-y:auto!important;overflow-x:hidden!important}
+#cbar{flex-shrink:0!important;position:relative;z-index:15!important;overflow:hidden}
+#cbar .tt{min-width:0!important;overflow:hidden!important}
+#cbar .st{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#cbar .ib{flex-shrink:0!important}
+#comp{flex-shrink:0!important;position:relative;z-index:15!important}
+#pro-send-opt{flex:none!important;width:24px!important;min-width:24px!important;height:36px!important;padding:0!important;display:inline-flex;align-items:center;justify-content:center}
+@media(max-width:820px){
+  #cbar{gap:2px!important;padding:6px 6px!important}
+  #cbar .ib{width:30px!important;height:30px!important;font-size:15px!important}
+  #cbar .av{width:34px!important;height:34px!important;font-size:14px!important}
+  #pillbox .ib{width:28px!important;height:34px!important;font-size:15px!important;padding:0!important}
+  #box{gap:4px!important}
+  #send,#mic{width:38px!important;height:38px!important;font-size:16px!important}
+}
+
 /* AMOLED theme & custom wallpaper/font vars */
 [data-theme="amoled"]{--bg:#000;--bg2:#0a0a0a;--bg3:#121212;--bd:#1f1f1f;--hov:#161616;--fg:#f2f4f8;--mut:#8b95a5}
 body.pro-wall #msgs{background-size:cover;background-position:center;background-attachment:fixed}
@@ -57,7 +76,7 @@ body.pro-wall #msgs{background-size:cover;background-position:center;background-
 .pj-badge{position:absolute;top:-5px;right:-4px;background:var(--acc);color:#fff;font-size:10px;font-weight:700;padding:1px 5px;border-radius:10px;min-width:16px;text-align:center}
 
 /* Sticky Date Header */
-#pro-sticky-date{position:sticky;top:6px;z-index:12;margin:0 auto 4px;width:fit-content;padding:3px 11px;border-radius:12px;background:rgba(20,25,35,.72);color:#fff;font-size:11.5px;font-weight:600;backdrop-filter:blur(6px);pointer-events:none;opacity:0;transition:opacity .2s}
+#pro-sticky-date{position:sticky;top:6px;z-index:12;margin:0 auto -22px;width:fit-content;padding:3px 11px;border-radius:12px;background:rgba(20,25,35,.72);color:#fff;font-size:11.5px;font-weight:600;backdrop-filter:blur(6px);pointer-events:none;opacity:0;transition:opacity .2s}
 #pro-sticky-date.on{opacity:1}
 
 /* Global Mini Audio Player Bar */
@@ -131,7 +150,7 @@ const PRO={
   quoteText:'', quoteMsgId:0, effectId:0, sendAs:0, sendAsName:'',
   mentions:[], reactions:[], mIdx:0, rIdx:0,
   draftTimer:null, lbZoom:1, lbRot:0,
-  stickersLoaded:false, stickerSets:[], activeSet:'', gifsLoaded:false, gifs:[]
+  stickersLoaded:false, stickersAcc:'', stickerSets:[], activeSet:'', gifsLoaded:false, gifsAcc:'', gifs:[]
 };
 
 /* ───────── 3. Rich Formatting Toolbar + Cloud Drafts + Send-As + Quote Bar ───────── */
@@ -265,6 +284,7 @@ function openSendOptionsMenu(ev){
       ]);
     }},
     {ic:'🎆',t:'Send with Message Effect',fn:openEffectsModal},
+    {ic:'🖼',t:'Pro Media Send (Spoiler / 1-View / Rotate / File)',fn:openProMediaModal},
     {ic:'🎲',t:'Send Dice / Dart / Slot',fn:openDiceModal},
     {ic:'🧠',t:'Create Quiz Poll',fn:openQuizModal},
     {ic:'☑️',t:'Create Checklist / To-Do',fn:openChecklistModal},
@@ -416,12 +436,12 @@ async function renderPicker(){
   }
   if(ppTab==='stickers'){
     ppPacks.style.display='flex';
-    if(!PRO.stickersLoaded){
+    if(!PRO.stickersLoaded||PRO.stickersAcc!==S.acc){PRO.stickersLoaded=false;PRO.activeSet='';
       ppBody.append(h('div',{class:'mut',text:'Loading installed sticker packs…',style:'padding:14px;text-align:center'}));
       try{
         const r=await gp('stickers');
         PRO.stickerSets=r.sets||[];
-        PRO.stickersLoaded=true;
+        PRO.stickersLoaded=true;PRO.stickersAcc=S.acc;
         if(PRO.stickerSets.length&&!PRO.activeSet)PRO.activeSet=PRO.stickerSets[0].short_name;
       }catch(e){ppBody.replaceChildren(h('div',{class:'mut',text:'Failed to load stickers'}));return}
     }
@@ -456,9 +476,9 @@ async function renderPicker(){
     return;
   }
   if(ppTab==='gifs'){
-    if(!PRO.gifsLoaded){
+    if(!PRO.gifsLoaded||PRO.gifsAcc!==S.acc){PRO.gifsLoaded=false;
       ppBody.append(h('div',{class:'mut',text:'Loading Saved GIFs…',style:'padding:14px;text-align:center'}));
-      try{const r=await gp('gifs');PRO.gifs=r.gifs||[];PRO.gifsLoaded=true}
+      try{const r=await gp('gifs');PRO.gifs=r.gifs||[];PRO.gifsLoaded=true;PRO.gifsAcc=S.acc}
       catch(e){ppBody.replaceChildren(h('div',{class:'mut',text:'Failed to load GIFs'}));return}
     }
     if(!PRO.gifs.length){ppBody.replaceChildren(h('div',{class:'mut',text:'No Saved GIFs yet. Type @gif query in chat to search!'}));return}
@@ -794,6 +814,27 @@ async function openChannelProModal(){
     }catch(e){perr(e)}
   }
 
+
+  async function showAdminLogFilter(){
+    const cats=['all','admin','ban','delete','edit','pin','settings','link','info'];
+    const bar2=h('div',{style:'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px'});
+    const list=h('div',{});
+    let items=[];
+    function draw(cat){
+      list.replaceChildren();
+      const fl=cat==='all'?items:items.filter(x=>x.cat===cat);
+      if(!fl.length){list.append(h('div',{class:'mut',text:'No log entries for filter: '+cat}));return}
+      fl.slice(0,40).forEach(e=>list.append(h('div',{class:'pro-row'},h('span',{text:(e.who?e.who+': ':'')+(e.text||'')}),h('small',{class:'mut',text:e.cat||''}))));
+    }
+    cats.forEach(c=>bar2.append(h('button',{class:'pro-chip',text:c,on:{click:()=>draw(c)}})));
+    out.replaceChildren(bar2,list);
+    list.append(h('div',{class:'mut',text:'Loading admin log…'}));
+    try{
+      const r=await api('/app/api/mg/log?'+Q({acc:S.acc,chat:S.chat}));
+      items=r.items||[];draw('all');
+    }catch(e){list.replaceChildren(h('div',{class:'mut',text:(e&&e.message)||'Admin log requires admin rights'}))}
+  }
+
   async function showSimilar(){
     out.replaceChildren(h('div',{class:'mut',text:'Finding similar channels…'}));
     try{
@@ -825,7 +866,7 @@ async function openChannelProModal(){
   [
     ['📊 Stats',showStats],['⚡ Boosts',showBoosts],['🎨 Accent Color',showColor],
     ['🔗 Link Joiners',showLinkImporters],['🧹 Clean Deleted',showClean],
-    ['📡 Similar Channels',showSimilar],['👑 Transfer Owner',showTransfer]
+    ['📜 Admin Log Filter',showAdminLogFilter],['📡 Similar Channels',showSimilar],['👑 Transfer Owner',showTransfer]
   ].forEach(([lbl,fn])=>bar.append(h('button',{class:'pro-chip',text:lbl,on:{click:fn}})));
   showStats();
 }
@@ -985,6 +1026,8 @@ async function openPrivacySettingsModal(){
       h('div',{class:'pro-row'},h('span',{text:'⚡ Double-Click Quick Reaction'}),qrInp),
       h('div',{class:'pro-row'},h('span',{text:'🖼 Custom Chat Wallpaper'}),wpInp),
       h('div',{class:'pro-row'},h('span',{text:'↵ Enter to Send (unchecked = Ctrl+Enter)'}),entCb),
+      h('div',{class:'pro-row'},h('span',{text:'🕒 24-Hour Clock Format'}),h('input',{type:'checkbox',checked:!!PSET.clock24,on:{change(ev){PSET.clock24=ev.target.checked;savePSet();toast('Clock format saved')}}})),
+      h('div',{class:'pro-row'},h('span',{text:'🔔 Browser Push Notifications'}),h('button',{class:'pro-chip',text:(typeof Notification!=='undefined'&&Notification.permission==='granted')?'✅ Enabled':'Enable Push',on:{async click(){if(typeof Notification==='undefined')return toast('Notifications unsupported');const p=await Notification.requestPermission();toast(p==='granted'?'🔔 Notifications enabled!':'Permission: '+p)}}})),
       h('small',{class:'mut',style:'display:block;margin-top:6px',text:'Shortcuts: Ctrl+K Quick Chat Switch · Ctrl+F Search · ↑ Edit Last · Alt+↑/↓ Prev/Next Chat · Esc Close'})
     );
     body.append(aCard);
@@ -1058,14 +1101,9 @@ const proChatBtn=h('button',{class:'ib',title:'Pro Tools (Stats, Boosts, Comment
   const items=[
     {ic:'📊',t:'Group / Channel Pro (Stats, Boosts, Color, Owner)',fn:openChannelProModal},
     {ic:'↪️',t:'Forward Selected (Hide Sender / Captions)',fn:()=>openForwardOptsModal()},
-    {ic:'💬',t:'Open Channel Post Comments…',fn:()=>{
-      const id=prompt('Enter Channel Post Message ID to view comments:', (S.msgs&&S.msgs.length)?String(S.msgs[S.msgs.length-1].id):'');
-      if(id)openCommentsModal(+id);
-    }},
-    {ic:'👁',t:'Check Who Read Message…',fn:()=>{
-      const id=prompt('Enter Message ID to see Read-By list:', (S.msgs&&S.msgs.length)?String(S.msgs[S.msgs.length-1].id):'');
-      if(id)openReadByModal(+id);
-    }},
+    {ic:'💬',t:'Channel Post Comments (Pick Post)',fn:()=>openMsgPickerModal('💬 Pick Post for Comments', openCommentsModal)},
+    {ic:'👁',t:'Who Read Message (Pick Message)',fn:()=>openMsgPickerModal('👁 Pick Message for Read-By', openReadByModal)},
+    {ic:'🖼',t:'Profile Photos History',fn:openUserPhotosModal},
     {ic:'🧩',t:'Open Bot Mini App (WebView)',fn:()=>openMiniAppModal(S.chat)},
     {ic:'👤',t:'Switch Send-As Profile/Channel',fn:openSendAsModal},
   ];
@@ -1101,6 +1139,131 @@ if(txt){
   },true);
 }
 
+
+function openMsgPickerModal(title, onPick){
+  const list=h('div',{style:'max-height:50vh;overflow:auto'});
+  const msgs=[...(S.msgs||[])].reverse().slice(0,30);
+  if(!msgs.length){return toast('No loaded messages in this chat yet')}
+  const close=modal(title,[list],[{t:'Close',fn:c=>c()}]);
+  msgs.forEach(m=>{
+    const txtPreview=(m.text||(m.media?'📎 '+m.media.kind:'Message'))+'';
+    list.append(h('div',{class:'pro-row',style:'cursor:pointer',on:{click(){close();onPick(m.id)}}},
+      h('div',{style:'min-width:0;flex:1'},
+        h('b',{text:'#'+m.id+' · '+(m.out?'You':(m.from||'Post'))}),
+        h('small',{class:'mut',style:'display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',text:txtPreview.slice(0,90)})
+      ),
+      h('span',{class:'pro-chip',text:'Open'})
+    ));
+  });
+}
+
+async function openUserPhotosModal(){
+  if(!S.chat||S.chat<0)return toast('Open a user chat to view profile photo history');
+  const body=h('div',{style:'max-height:50vh;overflow:auto'},h('div',{class:'mut',text:'Loading profile photos…'}));
+  modal('🖼 Profile Photos History',[body],[{t:'Close',fn:c=>c()}]);
+  try{
+    const r=await gp('user_photos',{user_id:S.chat});
+    body.replaceChildren(h('div',{class:'pro-card',text:`Total profile photos on Telegram: ${r.count||0}`}));
+    (r.photos||[]).forEach((p,i)=>body.append(h('div',{class:'pro-row'},h('b',{text:'Photo #'+(i+1)+' (ID '+p.id+')'}),h('small',{class:'mut',text:(p.date||'').slice(0,10)}))));
+  }catch(e){perr(e)}
+}
+
+function openProMediaModal(){
+  if(!S.chat)return toast('Open a chat first');
+  let curFile=null, rot=0;
+  const fInp=h('input',{type:'file',accept:'image/*,video/*,.pdf,*/*',style:'margin-bottom:8px;width:100%'});
+  const preview=h('canvas',{style:'display:none;max-width:100%;max-height:200px;border-radius:10px;margin:6px auto;border:1px solid var(--bd)'});
+  const rotBtn=h('button',{class:'pro-chip',text:'🔄 Rotate 90° (Browser)',style:'display:none;margin-bottom:8px',on:{click(){rot=(rot+90)%360;drawPrev()}}});
+  const cap=h('input',{placeholder:'Caption (optional)',style:'width:100%;padding:8px;margin-bottom:8px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)'});
+  const spCb=h('input',{type:'checkbox'});
+  const docCb=h('input',{type:'checkbox'});
+  const invCb=h('input',{type:'checkbox'});
+  const silCb=h('input',{type:'checkbox'});
+  const ttlSel=h('select',{style:'padding:5px 8px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)'},
+    [[0,'No Self-Destruct'],[5,'5s'],[10,'10s'],[30,'30s'],[60,'1 min']].map(([v,l])=>h('option',{value:String(v),text:l}))
+  );
+  let imgObj=null;
+  function drawPrev(){
+    if(!imgObj)return;
+    const ctx=preview.getContext('2d');
+    const sw=rot%180?imgObj.height:imgObj.width, sh=rot%180?imgObj.width:imgObj.height;
+    const scale=Math.min(1, 1280/Math.max(sw,sh));
+    preview.width=Math.round(sw*scale); preview.height=Math.round(sh*scale);
+    ctx.save(); ctx.translate(preview.width/2, preview.height/2); ctx.rotate(rot*Math.PI/180);
+    ctx.drawImage(imgObj, -imgObj.width*scale/2, -imgObj.height*scale/2, imgObj.width*scale, imgObj.height*scale);
+    ctx.restore();
+  }
+  fInp.onchange=()=>{
+    curFile=fInp.files&&fInp.files[0]; rot=0; imgObj=null;
+    preview.style.display='none'; rotBtn.style.display='none';
+    if(curFile&&curFile.type.startsWith('image/')){
+      const rd=new FileReader();
+      rd.onload=()=>{
+        const im=new Image();
+        im.onload=()=>{imgObj=im;preview.style.display='block';rotBtn.style.display='inline-flex';drawPrev()};
+        im.src=rd.result;
+      };
+      rd.readAsDataURL(curFile);
+    }
+  };
+  modal('🖼 Pro Media Send (Browser-Side)',[
+    fInp, preview, rotBtn, cap,
+    h('label',{style:'display:flex;gap:8px;margin:4px 0'},spCb,h('span',{text:'🌫 Spoiler Blur'})),
+    h('label',{style:'display:flex;gap:8px;margin:4px 0'},docCb,h('span',{text:'📄 Send as Uncompressed File'})),
+    h('label',{style:'display:flex;gap:8px;margin:4px 0'},invCb,h('span',{text:'↕ Show Media Above Caption'})),
+    h('label',{style:'display:flex;gap:8px;margin:4px 0'},silCb,h('span',{text:'🔕 Send Silently'})),
+    h('div',{class:'pro-row'},h('span',{text:'⏱ Self-Destruct Timer'}),ttlSel)
+  ],[
+    {t:'Cancel',fn:c=>c()},
+    {t:'Send Media',c:'p',async fn(c){
+      if(!curFile)return toast('Choose a file first');
+      let blob=curFile, fname=curFile.name;
+      if(imgObj&&rot!==0&&!docCb.checked){
+        blob=await new Promise(res=>preview.toBlob(res,'image/jpeg',0.9));
+        fname=fname.replace(/\.[^.]+$/,'')+'_rot.jpg';
+      }
+      const fd=new FormData();
+      fd.append('file',blob,fname); fd.append('caption',cap.value||'');
+      if(spCb.checked)fd.append('spoiler','1');
+      if(docCb.checked)fd.append('force_document','1');
+      if(invCb.checked)fd.append('invert_media','1');
+      if(silCb.checked)fd.append('silent','1');
+      if(+ttlSel.value)fd.append('ttl_seconds',ttlSel.value);
+      toast('Uploading media…');
+      try{
+        const res=await fetch('/app/api/pro/send_media_opts?'+Q({acc:S.acc,chat:S.chat}),{method:'POST',body:fd,headers:{'X-Requested-With':'app'}});
+        const j=await res.json(); if(!res.ok)throw new Error(j.error||'Upload failed');
+        c(); toast('✅ Sent!'); reloadChatMsgs();
+      }catch(e){perr(e)}
+    }}
+  ]);
+}
+
+// Hide floating overlays when leaving a chat (mobile back button or showEmpty)
+function cleanupProOverlays(){
+  jumps.classList.remove('on');
+  picker.classList.remove('on');
+  selQuoteBtn.style.display='none';
+  fmtBar.classList.remove('on');
+}
+if($('#back'))$('#back').addEventListener('click',cleanupProOverlays);
+if(typeof window.showEmpty==='function'){
+  const _origShowEmpty=window.showEmpty;
+  window.showEmpty=function(){cleanupProOverlays();return _origShowEmpty.apply(this,arguments)};
+}
+
+// Clickable #hashtag search inside messages
+if(msgsEl){
+  msgsEl.addEventListener('click',e=>{
+    const t=e.target&&e.target.textContent?e.target.textContent.trim():'';
+    if(/^#[A-Za-z0-9_]{2,40}$/.test(t)){
+      e.preventDefault();
+      openGlobalSearchModal();
+      setTimeout(()=>{const inp=document.querySelector('.mdl input');if(inp){inp.value=t;inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}))}},80);
+    }
+  });
+}
+
 // Expose read-only hook for automated mock-DOM testing
 window.__TGPRO__={
   PRO, PSET, allDialogs, popMenu, wrapSel, doProSend, togglePicker,
@@ -1110,7 +1273,7 @@ window.__TGPRO__={
   openFolderShareModal, openChannelProModal, openSendAsModal,
   openCommentsModal, openReadByModal, openStoriesProModal,
   openMiniAppModal, openPrivacySettingsModal, openQuickSwitcher,
-  loadCloudDraft, refreshUnreadJumps
+  loadCloudDraft, refreshUnreadJumps, openProMediaModal, openMsgPickerModal, openUserPhotosModal, cleanupProOverlays
 };
 })();
 '''
