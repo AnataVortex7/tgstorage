@@ -145,3 +145,37 @@ Secret बनवण्याच्या commands:
 
 `/download` आता फाइल आधी server वर पूर्ण उतरवत नाही — लगेच Telegram मधून stream करतो (Range + ETag) आणि background मध्ये cache भरतो; cache पूर्ण झाली की बाकी users ना disk वरून जाते, म्हणून browser बंद करून
 पुन्हा उघडल्यावर **Resume** त्याच byte पासून पुढे चालतो.
+
+## 🛠 Group / Channel Manage Center (`tgmanage.py` + `tgmanage_ui.py`)
+Telegram accounts UI (`/app`) → कोणतंही group/channel उघडा → Info (ⓘ) → **⚙ Manage** (owner/admin ला दिसतो; admin ला फक्त त्याच्या rights चे options चालतात).
+
+| Section | काय करता येतं |
+|---|---|
+| ✏️ Name, description & photo | title / description बदला, photo बदला / काढा |
+| 🔗 Chat type | **Private ↔ Public** (@username, live availability check), invite link copy |
+| 🔒 Privacy & protection | **Restrict saving content** (forward / save बंद), Approve new members, Join-to-send, Hide members, Hide history, Anti-spam, Signatures, Slow mode, Auto-delete timer, Reactions, Discussion group link/unlink |
+| 🧩 Default permissions | Telegram चे सगळे toggles (text, photos, videos, music, files, voice, stickers, GIF, links, polls, inline bots, add members, pin, change info, topics) |
+| 👥 Members & admins | filters (All / Admins / Recent / Bots / Restricted / Banned) + search + Load more; per-user: promote/edit admin (granular rights + custom title), restrict / mute (वेळ ठरवून), remove (परत join होऊ शकतो), ban (+ सगळे messages delete), unban; **➕ Add members** (list किंवा contacts मधून), **☑ multi-select** bulk remove/ban/unban, **🧹 Remove deleted accounts** |
+| 🙋 Join requests | approve / reject, approve all / reject all |
+| 📨 Invite links | title, usage limit, expiry, request-approval, edit, revoke, delete, revoked list |
+| 📜 Recent actions | admin log (48 तास), filters + search |
+| 💬 Topics | enable/disable, create, close, pin, delete |
+| ⚠️ Danger zone | Convert to supergroup, Unpin all, Leave, Delete (नाव टाइप करून confirm) |
+
+New Group / Channel dialog मध्येच: public/private + username, protected content, join approval, topics, auto-delete, आणि सुरुवातीचे members.
+
+**RAM / Flood:** members/requests/log फक्त 50-50 च्या pages मध्ये येतात, server वर साठवले जात नाहीत; overview cache 64 × 20 s; bulk काम background job (काउंटर + शेवटचे 50 errors, max 3 एकाच वेळी, 20 finished jobs); प्रत्येक account साठी एकावेळी फक्त 3 requests; `FLOOD_WAIT` आला की त्या request-type साठी Telegram ला पुन्हा request जात नाही (UI वर अचूक countdown), jobs flood संपेपर्यंत थांबून पुढे चालू राहतात; `PEER_FLOOD` आला तर job थांबतो.
+
+API: `/app/api/mg/*` (तेच login gate). Tests: `python -m unittest tests.test_tgmanage`.
+
+### 🔗 Telegram links UI मध्येच उघडतात
+Message मधली / bio-caption मधली / preview card किंवा bot button मधली कोणतीही Telegram link (`t.me/+invite`, `t.me/joinchat/…`, `t.me/username`, `t.me/channel/123`, `t.me/c/ID/123`, `t.me/bot?start=x`, `tg://join`, `tg://resolve`, `tg://privatepost`, `tg://user`) आता external browser / device Telegram app मध्ये न जाता **याच UI मध्ये** उघडते:
+invite link → preview card (नाव, members, description) + **Join / Request to join**; आधीच member असाल तर थेट chat; message link → chat उघडून त्या message वर jump; bot `?start=` → composer मध्ये `/start x`. Sticker packs, proxy, share सारख्या लिंक्स (UI मध्ये support नाही) फक्त त्याच वेळी बाहेर उघडतात. Ctrl/Cmd/मधला click केला तर normal browser behaviour. Endpoint: `POST /app/api/tglink`.
+
+## ⌨️ Composer & chat-list extras (`tgextra.py` + `tgextra_ui.py`)
+- **`/` command menu:** bot chat किंवा group मध्ये `/` टाइप केलं की commands ची list (description सह) येते; ↑/↓, Tab/Enter किंवा click. Private bot मध्ये tap केलं की command लगेच send होते, group मध्ये composer मध्ये insert होते (एकापेक्षा जास्त bots असतील तर `/cmd@bot`). Composer च्या डाव्या बाजूला **☰ Menu** (bot) / **/** (group) बटण.
+- **@mention:** group मध्ये `@` टाइप केलं की members ची suggestion list (@username असलेल्या).
+- **Inline bots:** `@gif_bot cats` (कोणताही `…bot`) टाइप करा → results list (text rows, thumbnails नाहीत = कमी RAM) → click करून send.
+- **Chat list menu (right-click / long-press):** Pin, **Mute (1 h / 8 h / 2 days / 1 week / forever)**, Mark as read / **unread**, **Add to folder**, Archive, Block, **Clear history** (सर्वांसाठी पर्यायासह), **Report**, Delete / Leave.
+- **Join bar:** link/search मधून उघडलेला public group/channel ज्यात तुम्ही नाही — तिथे composer ऐवजी **Join** बटण.
+API: `/app/api/x/*`. Tests: `python -m unittest tests.test_tgextra`.

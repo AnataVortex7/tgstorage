@@ -96,10 +96,8 @@ _DISK_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix='tg-disk')
 _F = [None]
 
 
-class ApiError(Exception):
-    def __init__(self, msg, code=400):
-        super().__init__(msg)
-        self.code = code
+from tgmanage import ApiError, ManageMixin, to_api_error, register as _register_manage_routes   # group/channel management engine
+from tgextra import ExtraMixin, register as _register_extra_routes                              # bot commands, mentions, inline bots, chat actions
 
 
 def _pwrite(fd, data, offset):
@@ -525,7 +523,7 @@ def cache_cleanup():
 
 
 # ───────────────────────── Manager ─────────────────────────
-class Manager:
+class Manager(ManageMixin, ExtraMixin):
     def __init__(self, db, notify):
         self.db, self.notify = db, notify
         self.acc, self.meta = db['tgacc'], db['meta']
@@ -1264,7 +1262,7 @@ class Manager:
         return {'id': utils.get_peer_id(ent), 'name': _name(ent), 'type': kind, 'username': getattr(ent, 'username', '') or '',
                 'unread': 0, 'last': '', 'ts': 0, 'pinned': False, 'muted': False, 'out': False, 'bot': bool(getattr(ent, 'bot', False)),
                 'verified': bool(getattr(ent, 'verified', False)), 'forum': bool(getattr(ent, 'forum', False)),
-                'online': False, 'mentions': 0, 'read_out': 0, 'read_in': 0, 'self': False,
+                'left': bool(getattr(ent, 'left', False)), 'online': False, 'mentions': 0, 'read_out': 0, 'read_in': 0, 'self': False,
                 'owner': bool(getattr(ent, 'creator', False)),
                 'admin': bool(getattr(ent, 'creator', False)) or getattr(ent, 'admin_rights', None) is not None}
 
@@ -2637,8 +2635,13 @@ def api(fn):
         try:
             return fn(*a, **k)
         except ApiError as e:
+            if e.retry_after:
+                return jsonify(error=str(e), retry_after=e.retry_after), e.code
             return jsonify(error=str(e)), e.code
         except Exception as e:
+            if type(e).__module__.startswith('telethon'):          # RPC errors -> readable text (+ FloodWait seconds)
+                ae = to_api_error(e)
+                return jsonify(error=str(ae), retry_after=ae.retry_after), (ae.code if ae.retry_after else 400)
             return jsonify(error=f'{type(e).__name__}: {e}'[:200]), 500
     return w
 
@@ -3181,6 +3184,9 @@ def api_topic_edit():
 def api_topic_delete():
     d = _json()
     return jsonify(M.call(M.a_delete_topic(_acc(d), _int('chat', src=d), _int('topic_id', src=d)), 30))
+
+_register_manage_routes(bp, api, lambda: M, _acc, _int, _json, jsonify, request)   # /app/api/mg/*
+_register_extra_routes(bp, api, lambda: M, _acc, _int, _json, jsonify, request)    # /app/api/x/*
 
 @bp.post('/api/resolve')
 @api

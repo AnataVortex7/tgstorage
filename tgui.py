@@ -353,7 +353,7 @@ function avatar(id,name,size,online){const a=h('div',{class:'av',style:`backgrou
  if(S.set.avatars&&S.acc&&id){const i=h('img',{alt:'',loading:'lazy',src:'/app/api/avatar?'+Q({acc:S.acc,chat:id}),on:{error(){i.remove()}}});a.append(i)}
  if(online)a.append(h('i',{class:'dot'}));return a}
 /* ---------- rich text ---------- */
-const SAFE=/^(https?:\/\/|mailto:)/i;
+const SAFE=/^(https?:\/\/|mailto:|tg:\/\/)/i;
 function wrapEnt(e,node,seg){const T=e.t;let el;
  if(T==='bold')el=h('b');else if(T==='italic')el=h('i');else if(T==='underline')el=h('u');else if(T==='strike')el=h('s');else if(T==='code')el=h('code');else if(T==='pre')el=h('pre');
  else if(T==='blockquote'){el=h('blockquote',{class:e.c?'exp':'',on:e.c?{click(ev){ev.stopPropagation();el.classList.toggle('open')}}:undefined})}else if(T==='spoiler'){el=h('span',{class:'sp-l',on:{click(){el.classList.add('rv')}}})}
@@ -2532,3 +2532,13 @@ async function installPwaModal(){
  }
  poll();setInterval(()=>{if(navigator.onLine){loadState().catch(()=>{});flushOutbox().catch(()=>{})}},60000);setInterval(()=>{if(Object.keys(S.typing).length)drawList()},3000)})();
 </script></body></html>'''
+
+# Manage Center (groups & channels): second <script> appended to the page, overrides drawManage / newGroupOrChannel
+try:
+    from tgmanage_ui import MANAGE_JS as _MANAGE_JS
+    from tgextra_ui import EXTRA_JS as _EXTRA_JS         # "/" command menu, @mentions, inline bots, chat menu, join bar
+    _head, _sep, _tail = UI_PAGE.rpartition('</script></body></html>')
+    if _sep:
+        UI_PAGE = _head + '</script><script>' + _MANAGE_JS + '</script><script>' + _EXTRA_JS + '</script></body></html>' + _tail
+except Exception as _e:                              # pragma: no cover
+    print('tgmanage_ui not loaded:', _e)
