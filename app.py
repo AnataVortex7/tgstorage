@@ -13,6 +13,17 @@ A tiny path router sends each web request to the right half (no URL clashes, sep
 """
 import os, sys, signal
 
+# 512 MB RAM: glibc gives every busy thread its own memory arena and keeps freed buffers. Limit that
+# BEFORE any thread starts (2 arenas, buffers >= 128 KB go straight back to the OS).
+try:
+    import ctypes
+    _libc = ctypes.CDLL("libc.so.6")
+    _libc.mallopt(-8, 2)                 # M_ARENA_MAX
+    _libc.mallopt(-3, 128 * 1024)        # M_MMAP_THRESHOLD
+    _libc.mallopt(-1, 128 * 1024)        # M_TRIM_THRESHOLD
+except Exception:                        # not glibc: run without it
+    _libc = None
+
 try:                                   # keep a rotating, secret-free copy of the log for the bot's /log command
     import logbuf
     logbuf.install()
@@ -101,6 +112,20 @@ storage_app = hub_app = None
 _loaded = False
 
 
+def _gzip(r):
+    """Compress pages / JSON (the /app page is ~340 KB raw). Files and streams are left untouched."""
+    from flask import request
+    import gzip
+    if (r.status_code != 200 or r.is_streamed or r.direct_passthrough or "Content-Encoding" in r.headers
+            or r.mimetype not in ("text/html", "application/json", "application/javascript")
+            or "gzip" not in request.headers.get("Accept-Encoding", "") or (r.content_length or 0) < 2048):
+        return r
+    r.set_data(gzip.compress(r.get_data(), 5))
+    r.headers["Content-Encoding"] = "gzip"
+    r.vary.add("Accept-Encoding")
+    return r
+
+
 def load():
     """Import both halves and wire them together. Slow on a small server (Mongo connect etc.),
     so the web server is already listening before this runs (see __main__)."""
@@ -121,6 +146,8 @@ def load():
         monitor.set_db(_h.MONGO_DB[0])     # bot-added servers survive restarts when MongoDB is configured
     except Exception as _e:
         print(f"[boot] monitor db: {_e}", flush=True)
+    for _a in (_s.app, _h.app):
+        _a.after_request(_gzip)
     storage_app, hub_app = _s, _h
     _loaded = True
 
@@ -186,6 +213,8 @@ def _keepalive_loop():
         time.sleep(180)
         try:
             gc.collect()
+            if _libc:
+                _libc.malloc_trim(0)          # hand freed memory back to the OS
         except Exception:
             pass
         u = os.environ.get("WEB_URL", "").strip().rstrip("/")

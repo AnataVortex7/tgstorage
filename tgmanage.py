@@ -624,6 +624,32 @@ class ManageMixin:
         await self._rq(aid, functions.messages.UnpinAllMessagesRequest(await self._peer(aid, chat)))
         return {'ok': True}
 
+    async def m_extra(self, aid, chat, action, value=None):
+        """Less common channel / supergroup tools (Manage -> More tools)."""
+        chat = int(chat)
+        if not is_chan(chat):
+            raise ApiError('This needs a supergroup or channel — convert the group first (Manage → Danger zone)')
+        ch, fx = await self._chan(aid, chat), functions
+        if action == 'boosts':
+            r = await self._rq(aid, fx.premium.GetBoostsStatusRequest(await self._peer(aid, chat)))
+            return {'ok': True, 'level': r.level, 'boosts': r.boosts,
+                    'next': getattr(r, 'next_level_boosts', None), 'url': r.boost_url}
+        if action == 'autotranslate':
+            req = fx.channels.ToggleAutotranslationRequest(ch, bool(value))
+        elif action == 'stickers':
+            name = str(value or '').strip().rstrip('/').split('/')[-1]
+            st = types.InputStickerSetShortName(name) if name else types.InputStickerSetEmpty()
+            req = fx.channels.SetStickersRequest(ch, st)
+        elif action == 'gigagroup':
+            req = fx.channels.ConvertToGigagroupRequest(ch)
+        elif action == 'clear_history':
+            req = fx.channels.DeleteHistoryRequest(ch, max_id=0, for_everyone=True)
+        else:
+            raise ApiError('Unknown action')
+        await self._rq(aid, req)
+        self._forget(aid, chat, dialogs=True)
+        return {'ok': True}
+
     async def m_topic_pin(self, aid, chat, topic_id, pinned):
         await self._rq(aid, functions.messages.UpdatePinnedForumTopicRequest(
             await self._peer(aid, chat), int(topic_id), bool(pinned)))
@@ -1234,6 +1260,12 @@ def register(bp, api, get_m, _acc, _int, _json, jsonify, request):
     def mg_flag():
         d = _json()
         return jsonify(call(get_m().m_flag(_acc(d), _int('chat', src=d), str(d.get('key', '')), B(d, 'value'))))
+
+    @bp.post('/api/mg/extra')
+    @api
+    def mg_extra():
+        d = _json()
+        return jsonify(call(get_m().m_extra(_acc(d), _int('chat', src=d), str(d.get('action', '')), d.get('value'))))
 
     @bp.get('/api/mg/username/check')
     @api

@@ -55,7 +55,7 @@ async function openMenu(){
 const mb=h('button',{class:'ib',id:'xmenu',title:'Bot commands',style:'display:none',on:{click(e){e.preventDefault();pop.style.display==='block'&&X.mode==='menu'?hide():openMenu()}}});
 $('#pillbox').prepend(mb);
 async function updMenuBtn(){const id=S.chat;mb.style.display='none';const c=await getCmds();if(S.chat!==id||!c)return;
- if(c.commands.length||(c.menu&&c.menu.t==='webapp')){mb.textContent=S.cd.type==='user'?'☰ Menu':'/';mb.style.display=''}}
+ if((c.commands||[]).length||(c.menu&&c.menu.t==='webapp')){mb.textContent=S.cd.type==='user'?'☰ Menu':'/';mb.style.display=''}}
 
 /* ───────── @mention ───────── */
 let mT=0;

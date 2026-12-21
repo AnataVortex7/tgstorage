@@ -574,3 +574,27 @@ class HttpRoutes(unittest.TestCase):
         self.assertEqual(r.get_json(), {'jobs': []})
         r = self.c.post('/app/api/mg/job/start', json={'acc': 'a_12345678', 'chat': CH, 'kind': 'bogus', 'items': [1]}, headers=self.H)
         self.assertEqual(r.status_code, 400)
+
+
+class TestExtraTools(unittest.TestCase):
+    CH = -1000000000055
+
+    def run_(self, action, value=None):
+        m = FM()
+        r = asyncio.run(m.m_extra('a', self.CH, action, value))
+        return r, m.cl.calls[-1]
+
+    def test_each_action_sends_its_request(self):
+        for action, value, name in (('autotranslate', True, 'ToggleAutotranslationRequest'),
+                                    ('stickers', 'https://t.me/addstickers/abc', 'SetStickersRequest'),
+                                    ('gigagroup', None, 'ConvertToGigagroupRequest'),
+                                    ('clear_history', None, 'DeleteHistoryRequest')):
+            r, call = self.run_(action, value)
+            self.assertTrue(r['ok'])
+            self.assertEqual(call[0], name)
+        self.assertEqual(self.run_('stickers', 'https://t.me/addstickers/abc')[1][1].stickerset.short_name, 'abc')
+
+    def test_basic_group_and_unknown_are_rejected(self):
+        for chat, action in ((-55, 'clear_history'), (self.CH, 'nope')):
+            with self.assertRaises(G.ApiError):
+                asyncio.run(FM().m_extra('a', chat, action))

@@ -21,6 +21,7 @@ transcoding, zero WebRTC media relay, bounded tiny caches):
     TTL, Blocked Users list + unblock, Multiple Profile Photos)
 """
 import io
+import html
 import random
 import time
 import asyncio
@@ -206,10 +207,8 @@ class ProMixin:
         try:
             res = await self._rq(aid, req_cls(**kw), idem=False)
         except TypeError:
-            for opt in ('invert_media', 'effect', 'send_as', 'reply_to'):
+            for opt in ('invert_media', 'effect', 'send_as'):     # keep reply_to (topic / reply target)
                 kw.pop(opt, None)
-            if reply_to:
-                kw['reply_to_msg_id'] = int(reply_to)
             res = await self._rq(aid, req_cls(**kw), idem=False)
 
         msg_id = 0
@@ -323,7 +322,7 @@ class ProMixin:
             items = [str(x).strip() for x in (data.get('items') or []) if str(x).strip()][:30]
             if not items:
                 raise ApiError('Add at least one checklist item')
-            lines = [f'<b>☑️ {title}</b>', ''] + [f'☐ {it}' for it in items]
+            lines = [f'<b>☑️ {html.escape(title)}</b>', ''] + [f'☐ {html.escape(it)}' for it in items]
             return await self.pro_send_rich(aid, chat, '\n'.join(lines), parse_mode='html',
                                             reply_to=reply_to or 0, silent=silent)
 
@@ -466,9 +465,18 @@ class ProMixin:
             file_reference=_hex(file_ref_hex),
         )
         buf = io.BytesIO()
+
+        def _cap(done, total):                 # stickers / GIFs are small; never buffer a big file in RAM
+            if max(done or 0, total or 0) > 8 * 1024 * 1024:
+                raise ApiError('File too large for sticker / GIF preview', 413)
+
         await cl.download_file(types.InputDocumentFileLocation(
-            id=doc.id, access_hash=doc.access_hash, file_reference=doc.file_reference, thumb_size=''), buf)
-        return buf.getvalue(), (mime or 'application/octet-stream')
+            id=doc.id, access_hash=doc.access_hash, file_reference=doc.file_reference, thumb_size=''),
+            buf, progress_callback=_cap)
+        # the mime comes from the URL: allow only media types (text/html here would be XSS)
+        safe = ('image/webp', 'image/png', 'image/jpeg', 'image/gif', 'video/webm', 'video/mp4',
+                'application/x-tgsticker')
+        return buf.getvalue(), (mime if mime in safe else 'application/octet-stream')
 
     async def pro_send_sticker(self, aid, chat, doc_id, access_hash, file_ref_hex, reply_to=0, silent=False):
         peer = await self._peer(aid, chat)
@@ -520,6 +528,8 @@ class ProMixin:
             raise ApiError('Select at least one message and one target chat')
         sent = 0
         for tc in targets:
+            if sent:
+                await asyncio.sleep(0.8)      # pacing: burst forwarding looks like spam
             dst = await self._peer(aid, tc)
             await self._rq(aid, functions.messages.ForwardMessagesRequest(
                 from_peer=src,
@@ -698,6 +708,10 @@ class ProMixin:
                 else:
                     await self._rq(aid, functions.messages.ReadHistoryRequest(peer=peer, max_id=0))
                 done += 1
+                await asyncio.sleep(0.35)
+            except ApiError as e:
+                if e.code == 429:
+                    break
             except Exception:
                 pass
         return {'ok': True, 'marked': done}
@@ -851,12 +865,16 @@ class ProMixin:
             channel=ch, filter=types.ChannelParticipantsRecent(), offset=0, limit=200, hash=0))
         deleted = [u for u in (getattr(r, 'users', []) or []) if getattr(u, 'deleted', False)]
         kicked = 0
-        for u in deleted[:max(1, min(int(max_kick or 50), 200))]:
+        for u in deleted[:max(1, min(int(max_kick or 50), 50))]:
             try:
                 rights = types.ChatBannedRights(until_date=int(time.time()) + 60, view_messages=True)
                 await self._rq(aid, functions.channels.EditBannedRequest(
                     channel=ch, participant=utils.get_input_peer(u), banned_rights=rights))
                 kicked += 1
+                await asyncio.sleep(0.8)
+            except ApiError as e:
+                if e.code == 429:
+                    break
             except Exception:
                 pass
         return {'ok': True, 'found': len(deleted), 'kicked': kicked}
@@ -1118,7 +1136,8 @@ def register(bp, api, get_m, _acc, _int, _json, jsonify, request):
         raw, mime = call(get_m().pro_sticker_bytes(
             _acc(), v.get('id', '0'), v.get('ah', '0'), v.get('ref', ''), v.get('mime', 'image/webp')), 30)
         from flask import Response
-        return Response(raw, mimetype=mime, headers={'Cache-Control': 'public, max-age=86400'})
+        return Response(raw, mimetype=mime, headers={'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff',
+                                                       'Content-Security-Policy': "default-src 'none'; sandbox"})
 
     @bp.post('/api/pro/sticker/send')
     @api

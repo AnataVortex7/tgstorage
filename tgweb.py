@@ -599,16 +599,16 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
                 {'$set': {'owner': self.instance, 'until': now + LEASE_SECS}},
                 upsert=True, return_document=ReturnDocument.AFTER)
             if r and r.get('owner') == self.instance:
-                self._lease_miss = 0
+                self._lease_ok = now
                 return True
             return False
         except Exception as e:
-            # DuplicateKeyError means another active owner holds {'_id': 'lease'} with until >= now
+            # DuplicateKeyError = another instance holds the lease: stop at once (two clients on one
+            # session get it revoked with AuthKeyDuplicated)
             if 'DuplicateKeyError' in type(e).__name__ or 'E11000' in str(e):
-                self._lease_miss = getattr(self, '_lease_miss', 0) + 1
-                return self._lease_miss < 2
-            # Transient MongoDB Atlas network blip / timeout -> keep existing lease state so accounts are NOT stopped!
-            return True if self.lease else False
+                return False
+            # DB blip: keep the lease only while it cannot yet have expired for anyone else
+            return bool(self.lease) and now - getattr(self, '_lease_ok', 0) < LEASE_SECS - 15
 
     def _release(self):
         try:
@@ -706,7 +706,7 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
                 await cl.disconnect()
             except Exception:
                 pass
-        self.next_try[aid] = time.time() + 60
+        self.next_try[aid] = time.time() + max(60, int(getattr(e, 'seconds', 0) or 0))
         if revoked and was != 'revoked':
             self.notify(f"🚨 Telegram account <b>{doc.get('label', aid)}</b> चं session रद्द झालं ({type(e).__name__}). "
                         f"UI मधून परत login करावं लागेल.")
@@ -767,7 +767,8 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
             if ar and ar.get('enabled') and ar.get('text') and not sm.get('out') and not sm.get('service'):
                 if getattr(ev, 'is_private', False):
                     sender = getattr(ev.message, 'sender', None) or await ev.get_sender()
-                    if sender and not getattr(sender, 'bot', False) and not getattr(sender, 'is_self', False):
+                    if sender and not getattr(sender, 'bot', False) and not getattr(sender, 'is_self', False) \
+                            and not getattr(sender, 'support', False) and getattr(sender, 'id', 0) not in (777000, 42777):
                         if ar.get('contacts_only') and not getattr(sender, 'contact', False):
                             return
                         now = time.time()
@@ -800,10 +801,10 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
             dids = list(getattr(ev, 'deleted_ids', []) or [])
             for mid in dids:
                 found = MSG_RECENT.get((aid, cid, mid))
-                if not found:
+                if not found and cid is None:
                     # Also search by mid if cid was None (common in non-channel private chats)
                     for (ka, kc, km), mv in list(MSG_RECENT.items()):
-                        if ka == aid and km == mid:
+                        if ka == aid and km == mid and kc > -1000000000000:
                             found = mv
                             cid = cid or kc
                             break
@@ -1636,7 +1637,7 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
             m = await cl.get_messages(chat, ids=mid)
             info = media_info(m) if m else None
             if not info:
-                _lru_put(self.thumbs, key, b'', 400, 16 * MB)
+                _lru_put(self.thumbs, key, b'', 400, 8 * MB)
                 raise ApiError('media नाही', 404)
             idx = _thumb_index(m)
             if info['kind'] == 'sticker' and 0 < info['size'] < 400 * 1024 and 'webp' in info['mime']:
@@ -1646,12 +1647,12 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
             elif info['kind'] == 'photo' and 0 < info['size'] < 300 * 1024:
                 data = (await cl.download_media(m, file=bytes),)
             else:
-                _lru_put(self.thumbs, key, b'', 400, 16 * MB)
+                _lru_put(self.thumbs, key, b'', 400, 8 * MB)
                 raise ApiError('thumb नाही', 404)
             await asyncio.sleep(0.05)
             if not data[0]:
                 raise ApiError('thumb अयशस्वी', 502)
-            _lru_put(self.thumbs, key, data[0], 400, 16 * MB)
+            _lru_put(self.thumbs, key, data[0], 400, 8 * MB)
             return data[0]
 
     async def a_info(self, aid, chat, mid):
@@ -1721,6 +1722,9 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
                 await asyncio.sleep(0.02)
 
         try:
+            blocked = self.__dict__.setdefault('_dl_flood', {}).get(j['acc'], 0) - time.time()
+            if blocked > 0:
+                raise ApiError(f'Telegram flood limit: {int(blocked) + 1} s थांबा', 429, int(blocked) + 1)
             cl = self._cl(j['acc'])
             m = await cl.get_messages(j['chat'], ids=j['id'])
             if not m or not getattr(m, 'media', None):
@@ -1864,6 +1868,9 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
                             raise
                         except Exception as w_err:
                             fw_sec = int(getattr(w_err, 'seconds', 0) or 0)
+                            if fw_sec > 90:          # never retry before Telegram allows it (ban risk)
+                                self._dl_flood[j['acc']] = time.time() + fw_sec
+                                raise ApiError(f'Telegram flood limit: {fw_sec} s थांबा', 429, fw_sec)
                             if fw_sec > 0:
                                 flood_until[0] = max(flood_until[0], time.time() + min(fw_sec + 2, 90))
                                 await asyncio.sleep(min(fw_sec + 2, 60))
@@ -2009,7 +2016,7 @@ class Manager(ManageMixin, ExtraMixin, ProMixin):
                 try:
                     ck = _ckey(up['acc'], int(up['chat']), m.id)
                     os.makedirs(CACHE_DIR, exist_ok=True)
-                    shutil.copy2(up['path'], _cpath(ck))
+                    await asyncio.get_running_loop().run_in_executor(None, shutil.copy2, up['path'], _cpath(ck))
                     _save_cmeta(ck, {
                         'key': ck, 'name': up['name'],
                         'mime': str(getattr(getattr(m, 'file', None), 'mime_type', '') or 'application/octet-stream'),
@@ -2356,7 +2363,7 @@ def _sec_headers():
             'Content-Security-Policy': "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; "
                                        "media-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
                                        "script-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; "
-                                       "frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"}
+                                       "frame-src 'self' https:; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"}
 
 _APP_ICON_SVG = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
 <defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#2AABEE"/><stop offset="100%" stop-color="#229ED9"/></linearGradient></defs>

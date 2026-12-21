@@ -535,17 +535,22 @@ def _acquire_lock(max_wait=420):
     try:
         coll = _lock_coll()
         t0 = time.time()
+        from pymongo.errors import DuplicateKeyError
         while True:
-            doc = coll.find_one({"_id": "tg"})
-            age = time.time() - (doc or {}).get("ts", 0)
-            if not doc or doc.get("owner") == INSTANCE_ID or age > LOCK_STALE:
+            now = time.time()
+            try:          # one atomic step: two new instances can never both get it
+                coll.update_one({"_id": "tg", "$or": [{"owner": INSTANCE_ID}, {"ts": {"$lt": now - LOCK_STALE}},
+                                                      {"ts": {"$exists": False}}]},
+                                {"$set": {"owner": INSTANCE_ID, "ts": now}}, upsert=True)
                 break
+            except DuplicateKeyError:
+                pass
             if time.time() - t0 > max_wait:
                 print("[lock] old instance still alive after waiting — continuing anyway", flush=True)
+                coll.replace_one({"_id": "tg"}, {"_id": "tg", "owner": INSTANCE_ID, "ts": time.time()}, upsert=True)
                 break
             _index_status["status"] = f"waiting for old instance to stop ({int(time.time() - t0)}s)"
             time.sleep(3)
-        coll.replace_one({"_id": "tg"}, {"_id": "tg", "owner": INSTANCE_ID, "ts": time.time()}, upsert=True)
         print(f"[lock] acquired by {INSTANCE_ID} after {int(time.time() - t0)}s", flush=True)
     except Exception as e:
         print(f"[lock] unavailable ({e}) — continuing without it", flush=True)
@@ -2368,7 +2373,7 @@ dialog input{width:100%;padding:8px 10px;border:1px solid var(--line);border-rad
   .addr{min-width:70px}
   #viewer .nv{width:36px;height:52px}
   #navbtn{display:inline-block}
-  #nav{position:fixed;left:0;top:96px;bottom:30px;z-index:40;display:none;box-shadow:var(--shadow);width:270px}
+  #nav{position:fixed;left:0;top:136px;bottom:30px;z-index:40;display:none;box-shadow:var(--shadow);width:270px}
   #nav.open{display:block}
   #q{width:92px;padding:0 6px}
   #grp{max-width:96px}
@@ -2376,6 +2381,8 @@ dialog input{width:100%;padding:8px 10px;border:1px solid var(--line);border-rad
   .cb{padding:6px 9px}
   #preview{display:none!important}
   .icons .it{width:96px}
+  .bar:not(.cmd){flex-wrap:wrap}
+  .bar #q{flex:1 0 100%;width:100%}
   .details .hd,.details .it{grid-template-columns:28px 1fr 80px}
   .details .ty,.details .hd div:nth-child(4){display:none}
 }
@@ -2571,7 +2578,11 @@ async function go(path, push = true) {
   const r = await api('/api/list?path=' + encodeURIComponent(path));
   if (my !== navSeq) return;
   $('#content').classList.remove('loading');
-  if (r.ok === false) { toast('❌ ' + r.msg, true); return; }
+  if (r.ok === false) {
+    toast('❌ ' + r.msg, true);
+    if (!$('#content').childElementCount) $('#content').innerHTML = '<div class="empty"><b>📂</b>Folder उघडता आला नाही. Group जोडला नसेल तर ⋯ menu → ➕ Add group वापरा.</div>';
+    return;
+  }
   S.search = ''; S.recent = false; S.filter = 'all'; $('#q').value = '';
   S.path = r.path; S.topicId = r.topic_id; S.folders = r.folders; S.files = r.files; tag();
   S.sel.clear(); S.anchor = null;
@@ -4077,8 +4088,6 @@ def _bk_auth():
     """None if the bearer token is valid, else an error response."""
     h = request.headers.get("Authorization", "")
     tok = h[7:].strip() if h.startswith("Bearer ") else ""
-    if tok and token_manager.get_token(tok):        # exact token only (names never authenticate)
-        return None
     tok_env = os.environ.get("BACKUP_TOKEN", "").strip() or BACKUP_TOKEN
     if len(tok_env) < 16:
         return jsonify({"ok": False, "msg": "backup API disabled (set BACKUP_TOKEN)"}), 503
@@ -4272,7 +4281,7 @@ def hapi_pc_upload():
     tmp_dir = os.path.join(TMP_DIR, f"pcup_{secrets.token_hex(6)}")
     os.makedirs(tmp_dir, exist_ok=True)
     safe_disk_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", fname) or "file"
-    tmp_raw  = os.path.join(tmp_dir, "raw.bin")
+    tmp_raw  = tmp_dir + ".gz"             # outside tmp_dir: cannot clash with the file name
     tmp_file = os.path.join(tmp_dir, safe_disk_name)
     inp, left = request.environ["wsgi.input"], length
     try:
@@ -4288,7 +4297,15 @@ def hapi_pc_upload():
 
         if is_gz:
             with _gzip.open(tmp_raw, "rb") as gzf, open(tmp_file, "wb") as out_f:
-                shutil.copyfileobj(gzf, out_f)
+                total = 0
+                while True:
+                    block = gzf.read(1 << 20)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > PC_FILE_MAX_MB << 20:
+                        return jsonify({"ok": False, "msg": f"file exceeds {PC_FILE_MAX_MB} MB limit"}), 413
+                    out_f.write(block)
             try:
                 os.unlink(tmp_raw)
             except OSError:
@@ -4352,7 +4369,7 @@ def hapi_pc_upload():
             raise RuntimeError(f"{type(last_ex).__name__}: {last_ex}" if last_ex else "Upload failed")
 
         with _pc_upload_sem:
-            status_tag, val, final_tid = tg(_send_as_is(tid), timeout=50)
+            status_tag, val, final_tid = tg(_send_as_is(tid), timeout=50, cancel=True)
 
         if status_tag == "flood":
             # Return HTTP 200 with retry_after so backup.ps1 pauses cleanly on the PC without hitting Koyeb's 60s timeout!
@@ -4379,6 +4396,10 @@ def hapi_pc_upload():
         return jsonify({"ok": False, "msg": f"{type(e).__name__}: {e}"}), 500
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            os.unlink(tmp_dir + ".gz")
+        except OSError:
+            pass
 
 
 _PC_CHUNK_JOBS = {}
@@ -4427,6 +4448,7 @@ def hapi_pc_up_start():
     with _PC_CHUNK_LOCK:
         _PC_CHUNK_JOBS[uid] = {
             "id": uid,
+            "lock": threading.Lock(),
             "gid": gid,
             "folder": folder,
             "fname": fname,
@@ -4460,32 +4482,33 @@ def hapi_pc_up_chunk():
         job = _PC_CHUNK_JOBS.get(uid)
     if not job:
         return jsonify({"ok": False, "msg": "upload job not found or expired"}), 404
-    if job["state"] != "receiving":
-        return jsonify({"ok": False, "msg": f"job is in state {job['state']}"}), 409
-    if off != job["written"]:
-        return jsonify({"ok": False, "written": job["written"], "msg": "offset mismatch"}), 409
-    if length <= 0 or job["written"] + length > job["size"]:
-        return jsonify({"ok": False, "msg": "invalid chunk size"}), 400
+    with job["lock"]:          # two requests with the same offset must not both append
+        if job["state"] != "receiving":
+            return jsonify({"ok": False, "msg": f"job is in state {job['state']}"}), 409
+        if off != job["written"]:
+            return jsonify({"ok": False, "written": job["written"], "msg": "offset mismatch"}), 409
+        if length <= 0 or job["written"] + length > job["size"]:
+            return jsonify({"ok": False, "msg": "invalid chunk size"}), 400
 
-    inp, left = request.environ["wsgi.input"], length
-    try:
-        with open(job["path"], "ab") as f:
-            while left > 0:
-                buf = inp.read(min(1 << 20, left))
-                if not buf:
-                    break
-                f.write(buf)
-                left -= len(buf)
-        if left > 0:
-            # Truncate back to job["written"] so client retry from same offset stays clean
-            with open(job["path"], "r+b") as f:
-                f.truncate(job["written"])
-            return jsonify({"ok": False, "written": job["written"], "msg": "incomplete chunk stream"}), 400
-        job["written"] += length
-        job["ts"] = time.time()
-        return jsonify({"ok": True, "written": job["written"]})
-    except Exception as e:
-        return jsonify({"ok": False, "msg": str(e)}), 500
+        inp, left = request.environ["wsgi.input"], length
+        try:
+            with open(job["path"], "ab") as f:
+                while left > 0:
+                    buf = inp.read(min(1 << 20, left))
+                    if not buf:
+                        break
+                    f.write(buf)
+                    left -= len(buf)
+            if left > 0:
+                # Truncate back to job["written"] so client retry from same offset stays clean
+                with open(job["path"], "r+b") as f:
+                    f.truncate(job["written"])
+                return jsonify({"ok": False, "written": job["written"], "msg": "incomplete chunk stream"}), 400
+            job["written"] += length
+            job["ts"] = time.time()
+            return jsonify({"ok": True, "written": job["written"]})
+        except Exception as e:
+            return jsonify({"ok": False, "msg": str(e)}), 500
 
 def _start_async_tg_send(job):
     gid = job["gid"]
@@ -4597,10 +4620,11 @@ def hapi_pc_up_finish():
         return jsonify({"ok": False, "msg": "upload job not found"}), 404
     if job["written"] != job["size"]:
         return jsonify({"ok": False, "written": job["written"], "size": job["size"], "msg": "not all bytes received yet"}), 409
-    if job["state"] == "receiving":
-        job["state"] = "sending"
-        job["ts"] = time.time()
-        _start_async_tg_send(job)
+    with job["lock"]:          # start the Telegram upload exactly once
+        if job["state"] == "receiving":
+            job["state"] = "sending"
+            job["ts"] = time.time()
+            _start_async_tg_send(job)
     return jsonify({"ok": True, "state": job["state"]})
 
 @app.route("/hapi/pc_up_status", methods=["GET"])
@@ -4689,7 +4713,7 @@ def hapi_backup_put(name):
                     kw["message_thread_id"] = tid
                 m = await _tg_client.send_document(gid, tmp, **kw)
                 return m.id
-            mid = tg(_up(), timeout=900)
+            mid = tg(_up(), timeout=900, cancel=True)
             trow = db_one("SELECT path FROM topics WHERE group_id=? AND topic_id=?", (gid, tid))
             folder_path = trow["path"] if trow else BACKUP_TOPIC
             db_exec("""INSERT OR IGNORE INTO files (group_id, msg_id, topic_id, folder_path, filename, size, mime_type)
@@ -4886,6 +4910,7 @@ def _term_reader(fd, proc):
             if _term["fd"] != fd:          # a newer session replaced this one
                 break
             _term["buf"].extend(chunk)
+            _term["last"] = time.time()
             if len(_term["buf"]) > TERM_BUF_MAX:
                 drop = len(_term["buf"]) - TERM_BUF_MAX // 2
                 del _term["buf"][:drop]
@@ -5095,8 +5120,6 @@ def api_term_poll():
         data = bytes(_term["buf"][start:])
         newoff = _term["off"] + len(_term["buf"])
         alive = _term_alive()
-    if alive:
-        _term["last"] = time.time()
     return jsonify({"ok": True, "data": _b64.b64encode(data).decode(), "next": newoff, "alive": alive})
 
 @app.route("/api/term/write", methods=["POST"])
@@ -5387,6 +5410,8 @@ def hapi_rclone_upload_finish(uid):
     with up.lock:
         if d.get("size") and int(d["size"]) != up.size:
             return jsonify({"ok": False, "msg": "size mismatch", "offset": up.size}), 409
+        if _UPLOADS.get(uid) is not up:          # a parallel finish / abort already took it
+            return jsonify({"ok": False, "msg": "unknown or expired upload id — start again"}), 404
         with _UPLOADS_LOCK: _UPLOADS.pop(uid, None)
         return _finish_upload(up, d.get("sha256"), d.get("md5"))
 

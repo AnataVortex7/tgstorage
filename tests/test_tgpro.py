@@ -88,7 +88,7 @@ class _FakeClient:
     async def get_entity(self, uid):
         return _ns(id=uid, first_name=f'User{uid}', last_name='', username=f'user{uid}')
 
-    async def download_file(self, loc, buf):
+    async def download_file(self, loc, buf, **kw):
         buf.write(b'FAKE_WEBP_BYTES')
 
     async def send_message(self, peer, text, reply_to=None):

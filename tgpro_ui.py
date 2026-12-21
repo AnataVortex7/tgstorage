@@ -69,8 +69,11 @@ body.pro-wall #msgs{background-size:cover;background-position:center;background-
 .pp-packs button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
 
 /* Floating jump buttons (@, heart, scroll-bottom) */
-#pro-jumps{position:fixed;right:16px;bottom:132px;z-index:55;display:none;flex-direction:column;gap:8px;align-items:center}
+#pro-jumps{position:fixed;right:16px;bottom:132px;z-index:40;display:none;flex-direction:column;gap:8px;align-items:center}
 #pro-jumps.on{display:flex}
+body.info-on #pro-jumps,body:has(.ov) #pro-jumps{display:none}
+#lbcap{bottom:76px!important}
+@media(min-width:821px) and (max-width:1200px){#app{position:relative}#info{position:absolute;right:0;top:0;bottom:0;box-shadow:-8px 0 24px rgba(0,0,0,.25)}}
 .pj-btn{width:40px;height:40px;border-radius:50%;border:1px solid var(--bd);background:var(--bg);color:var(--fg);box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer;font-size:16px;display:flex;align-items:center;justify-content:center;position:relative}
 .pj-btn:hover{background:var(--hov)}
 .pj-badge{position:absolute;top:-5px;right:-4px;background:var(--acc);color:#fff;font-size:10px;font-weight:700;padding:1px 5px;border-radius:10px;min-width:16px;text-align:center}
@@ -102,7 +105,7 @@ body.pro-wall #msgs{background-size:cover;background-position:center;background-
 #pro-sel-quote{position:fixed;display:none;z-index:95;background:var(--acc);color:#fff;border:0;border-radius:9px;padding:5px 10px;font-size:12px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,.3);cursor:pointer}
 
 /* Lightbox Zoom/Rotate toolbar */
-#pro-lb-tools{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:120;display:none;gap:8px;background:rgba(15,18,26,.82);padding:6px 12px;border-radius:20px;backdrop-filter:blur(8px)}
+#pro-lb-tools{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:72;display:none;gap:8px;background:rgba(15,18,26,.82);padding:6px 12px;border-radius:20px;backdrop-filter:blur(8px)}
 #pro-lb-tools.on{display:flex}
 #pro-lb-tools button{border:0;background:transparent;color:#fff;font-size:14px;padding:4px 8px;cursor:pointer;border-radius:8px}
 #pro-lb-tools button:hover{background:rgba(255,255,255,.16)}
@@ -1251,6 +1254,17 @@ if(typeof window.showEmpty==='function'){
   const _origShowEmpty=window.showEmpty;
   window.showEmpty=function(){cleanupProOverlays();return _origShowEmpty.apply(this,arguments)};
 }
+
+// Phone back button closes the chat without clicking #back: clean up there too
+if(typeof window.closeChatView==='function'){
+  const _origCloseChat=window.closeChatView;
+  window.closeChatView=function(){cleanupProOverlays();return _origCloseChat.apply(this,arguments)};
+}
+// Mouse wheel scrolls the tab rows sideways (their scrollbar is hidden, so PC users could not reach the last tabs)
+document.addEventListener('wheel',e=>{
+  const row=e.target.closest&&e.target.closest('#folders,#tbar,.tabs');
+  if(row&&row.scrollWidth>row.clientWidth&&Math.abs(e.deltaY)>Math.abs(e.deltaX)){e.preventDefault();row.scrollLeft+=e.deltaY}
+},{passive:false});
 
 // Clickable #hashtag search inside messages
 if(msgsEl){

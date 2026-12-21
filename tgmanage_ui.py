@@ -72,6 +72,7 @@ function render(b){
  add('inv','📨','Invite links',can('invite_users'),buildInvites);
  add('log','📜','Recent actions',!o.basic&&(can('change_info')||o.my.creator||o.my.rights),buildLog);
  add('topics','💬','Topics',o.kind==='supergroup',buildTopics);
+ add('more','🧰','More tools',!o.basic,buildMore);
  add('danger','⚠️','Danger zone',true,buildDanger);
  const sum=h('div',{class:'mg-sum'},
   h('div',{on:{click(){openSec('members')}}},h('b',{text:o.members}),h('small',{text:o.kind==='channel'?'Subscribers':'Members'})),
@@ -290,6 +291,21 @@ function buildTopics(el){const o=MG.ov,box=h('div',{style:'display:flex;flex-dir
 
 /* ───────── 10. danger zone ───────── */
 function gone(){S.chat=null;try{showEmpty()}catch(e){}if(S.info)toggleInfo();return loadDialogs()}
+function buildMore(el){const o=MG.ov,ch=o.kind==='channel',own=o.my.creator,ed=own||can('change_info');
+ const run=(action,value)=>mpost('extra',{chat:S.chat,action,value});
+ const act=(label,action,value,done,cls)=>btn(label,async()=>{try{await run(action,value);toast(done)}catch(e){fail(e)}},cls);
+ const ask=(label,question,ok,action,done)=>btn(label,()=>confirmBox(question,ok,async()=>{try{await run(action);toast(done)}catch(e){fail(e)}}),'red');
+ const info=h('div',{class:'mg-hint'}),rows=[];
+ rows.push(btn('🚀 Boost status',async()=>{try{const r=await run('boosts');
+  kids(info,h('div',{text:'Level '+r.level+' · '+r.boosts+' boosts'+(r.next?' · next level at '+r.next:'')}),h('a',{href:r.url,target:'_blank',rel:'noopener',text:r.url}))}catch(e){fail(e)}}),info);
+ if(ch&&ed)rows.push(h('div',{class:'mg-hint',text:'Auto-translate posts (Telegram asks for a minimum boost level)'}),
+  h('div',{class:'mg-two'},act('🌐 Turn on','autotranslate',true,'✅ Auto-translate on'),act('Turn off','autotranslate',false,'✅ Auto-translate off')));
+ if(!ch&&ed){const s=h('input',{placeholder:'Sticker set link or name (empty = remove)'});
+  rows.push(s,btn('🎟 Save group sticker set',async()=>{try{await run('stickers',s.value);toast('✅ Sticker set saved')}catch(e){fail(e)}}))}
+ if(!ch&&own)rows.push(ask('📢 Convert to broadcast group','Permanent: only admins will be able to send messages. Continue?','Convert','gigagroup','✅ Converted'));
+ if(own)rows.push(ask('🧹 Clear history for everyone','Delete the chat history for ALL members? This cannot be undone.','Delete history','clear_history','✅ History cleared'));
+ kids(el,rows)}
+
 function buildDanger(el){const o=MG.ov,rows=[];
  if(o.basic&&(o.my.creator||can('add_admins')))rows.push(h('div',{class:'mg-card'},h('b',{text:'⬆️ Convert to supergroup'}),h('small',{text:'Unlocks public links, topics, join requests, per-user restrictions, recent actions, anti-spam. Can’t be undone.'}),
   btn('Convert',()=>confirmBox('Convert this group to a supergroup? This is permanent.','Convert',async()=>{try{const r=await mpost('migrate',{chat:S.chat});toast('✅ Converted');await gone();if(r.new_id)openById(r.new_id,0)}catch(e){fail(e)}},false))));
