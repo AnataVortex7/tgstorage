@@ -2367,6 +2367,7 @@ dialog input{width:100%;padding:8px 10px;border:1px solid var(--line);border-rad
 #st-i{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 #navbtn{display:none}
 .btns .primary,.chip.on{background:var(--acc)}
+@media(min-width:761px){.cmd{flex-wrap:wrap}}
 @media(max-width:760px){
   .cmd .cb{padding:6px 8px}
   #fw,#gadd{display:none}
@@ -2461,6 +2462,8 @@ dialog input{width:100%;padding:8px 10px;border:1px solid var(--line);border-rad
 </dialog>
 
 <script>
+/* never print "null" / "false" from conditional children */
+for(const m of ['append','prepend','replaceChildren','before','after']){const f=Element.prototype[m];Element.prototype[m]=function(...a){return f.apply(this,a.filter(v=>v!=null&&v!==false))}}
 (() => {
 'use strict';
 const $ = s => document.querySelector(s);

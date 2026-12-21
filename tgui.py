@@ -237,6 +237,8 @@ audio{max-width:100%;height:38px;margin-top:3px}.card{border-left:3px solid var(
 <div id="fv"><div class="vh"><b id="fvt"></b><span id="fvst" style="font-size:12px;color:#6ee7b7"></span><a class="ib" id="fvd" title="Fast Download to Browser">⬇</a><button class="ib" id="fvx" title="Close">✕</button></div><div class="vb" id="fvb"></div></div>
 <div id="toast"></div><iframe name="tg_dl_frame" id="dlframe" style="display:none"></iframe>
 <script>
+/* never print "null" / "false" from conditional children */
+for(const m of ['append','prepend','replaceChildren','before','after']){const f=Element.prototype[m];Element.prototype[m]=function(...a){return f.apply(this,a.filter(v=>v!=null&&v!==false))}}
 'use strict';
 const $=(s,r)=>(r||document).querySelector(s);
 const h=(t,p,...k)=>{const e=document.createElement(t);if(p)for(const[a,v]of Object.entries(p)){if(v==null||v===false)continue;if(a==='on')for(const[ev,f]of Object.entries(v))e.addEventListener(ev,f);else if(a==='text')e.textContent=v;else if(a==='class')e.className=v;else if(a==='style')e.style.cssText=v;else e.setAttribute(a,v===true?'':v)}for(const c of k.flat(9)){if(c==null||c===false)continue;e.append(c.nodeType?c:document.createTextNode(String(c)))}return e};

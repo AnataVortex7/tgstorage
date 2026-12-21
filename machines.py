@@ -712,6 +712,8 @@ button.pri{background:var(--acc);color:#fff}button.pri:hover:not(:disabled){back
  <div id="pane"><div id="sb"></div><div id="list"></div><div id="status"><span id="st1"></span><span id="st2"></span><span id="st3" style="margin-left:auto"></span></div><div id="drop">Drop files to upload here</div></div></div>
 <div id="tx"></div>
 <script>
+/* never print "null" / "false" from conditional children */
+for(const m of ['append','prepend','replaceChildren','before','after']){const f=Element.prototype[m];Element.prototype[m]=function(...a){return f.apply(this,a.filter(v=>v!=null&&v!==false))}}
 (()=>{
 const $=id=>document.getElementById(id);
 const h=(t,p,...k)=>{const e=document.createElement(t);for(const a in p||{}){if(a==='class')e.className=p[a];else if(a.startsWith('on'))e[a]=p[a];else e.setAttribute(a,p[a])}k.flat().forEach(c=>e.append(c==null?'':c));return e};
