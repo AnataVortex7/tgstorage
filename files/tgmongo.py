@@ -668,7 +668,8 @@ class MongoDatabase:
 class MongoClient:
     """MongoClient("tgdb+https://TOKEN@host"). Mongo options such as maxPoolSize are accepted and ignored."""
 
-    def __init__(self, uri=None, default_db="app", **_ignored):
+    def __init__(self, uri=None, default_db=None, **_ignored):
+        default_db = default_db or os.environ.get("TGDB_DB") or "app"
         uri = uri or next((os.environ[n] for n in _ENV if os.environ.get(n)), "")
         if uri.startswith("bk_tok_"):                    # only the token: use the default server
             scheme, host = (os.environ.get("TGBAK_URL") or DEFAULT_URL).split("://", 1)
@@ -1162,6 +1163,8 @@ def _chooser(ours, original):
     class Chooser:
         def __new__(cls, *a, **kw):
             host = a[0] if a else kw.get("host")
+            if isinstance(host, (list, tuple)) and len(host) == 1:
+                host = host[0]
             if _is_ours(host):
                 kw.pop("host", None)
                 return ours(host, **{k: v for k, v in kw.items() if k == "default_db"})
@@ -1189,8 +1192,13 @@ def install():
     if _installed:
         return
     _installed = True
+    try:                                   # motor copies the real classes when imported: load it before patching
+        import motor.motor_asyncio         # noqa: F401
+    except ImportError:
+        pass
     for module, name, ours, make in (
             ("pymongo", "MongoClient", MongoClient, _chooser),
+            ("pymongo.mongo_client", "MongoClient", MongoClient, _chooser),     # from pymongo.mongo_client import ...
             ("pymongo", "AsyncMongoClient", AsyncMongoClient, _chooser),
             ("motor.motor_asyncio", "AsyncIOMotorClient", AsyncMongoClient, _chooser),
             ("motor.motor_asyncio", "AsyncIOMotorGridFSBucket", AsyncGridFSBucket, _grid),
@@ -1201,3 +1209,35 @@ def install():
             setattr(mod, name, make(ours, getattr(mod, name)))
         except (ImportError, AttributeError):
             pass
+
+
+def check(folder="."):
+    """python tgmongo.py [project folder] - list the lines to look at before switching."""
+    import re
+    rules = [
+        (r"mongoengine", "does NOT work with tgmongo: keep real MongoDB for this project"),
+        (r"flask_pymongo|beanie|odmantic|umongo", "library on top of MongoDB: not tested with tgmongo"),
+        (r"pymongo\.(synchronous|asynchronous)\.mongo_client", "install() does not catch this import: use 'from pymongo import ...'"),
+        (r"get_default_database\(|get_database\(\s*\)", "no database name: set env TGDB_DB"),
+        (r"\.watch\(|\.map_reduce\(|\$where|\$text|\$geo|\$near|\$graphLookup", "special MongoDB feature: test this"),
+    ]
+    found = 0
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if d not in (".git", "venv", ".venv", "node_modules", "__pycache__")]
+        for fn in files:
+            if not fn.endswith(".py") or fn == "tgmongo.py":
+                continue
+            path = os.path.join(root, fn)
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for no, line in enumerate(f, 1):
+                    for pattern, why in rules:
+                        if re.search(pattern, line):
+                            found += 1
+                            print(f"{path}:{no}: {why}\n    {line.strip()[:120]}")
+    print(f"{found} line(s) to check" if found else "no known problem found (still test once)")
+    return found
+
+
+if __name__ == "__main__":
+    import sys
+    check(sys.argv[1] if len(sys.argv) > 1 else ".")

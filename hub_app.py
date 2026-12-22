@@ -873,7 +873,8 @@ def _send_token_guide(chat, tok_info, new=False):
         "client = MongoClient(os.environ[\"MONGO_URL\"])\ndb = client[\"mydb\"]   # backup घेतलेल्या DB चं नाव</pre>",
         "किंवा imports न बदलता, app च्या अगदी सुरुवातीला:",
         "<pre>import tgmongo\ntgmongo.install()</pre>",
-        "ℹ️ URL च्या शेवटी /dbname लावू नका. DB चं नाव <code>client[\"mydb\"]</code> मध्ये द्या.",
+        "ℹ️ URL च्या शेवटी /dbname लावू नका. DB चं नाव <code>client[\"mydb\"]</code> मध्ये द्या, किंवा env <code>TGDB_DB=mydb</code>.",
+        "🔍 Project तपासा: <code>python tgmongo.py .</code>",
         "⚠️ या URL मध्ये token आहे — GitHub वर टाकू नका."]))
 
 

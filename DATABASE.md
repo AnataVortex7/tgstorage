@@ -153,3 +153,5 @@ db = client["mydb"]
 * `MongoClient()` ला URL न देता वापरलं तर `tgmongo` क्रमाने `MONGO_URI`, `MONGODB_URI`, `TGDB_URI`, `TGBAK_TOKEN` वाचतो (`MONGO_URL` नाही).
 * URL च्या शेवटी `/dbname` लावू नका.
 * tgstorage server च्या स्वतःच्या `MONGO_URI` मध्ये खरा MongoDB URL तसाच ठेवा.
+* `get_default_database()` साठी env `TGDB_DB=mydb` द्या (नाहीतर `app`).
+* Switch करण्याआधी project तपासा: `python tgmongo.py .`
