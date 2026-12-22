@@ -168,6 +168,7 @@ def _normalize_quick_links(raw: Any) -> List[Dict[str, str]]:
 _AGENT_EXTRA_COLUMNS: List[Tuple[str, str]] = [
     ("hosting_platform", "TEXT DEFAULT ''"),
     ("public_url", "TEXT DEFAULT ''"),
+    ("deploy_url", "TEXT DEFAULT ''"),
     ("git_repo", "TEXT DEFAULT ''"),
     ("git_branch", "TEXT DEFAULT ''"),
     ("port", "INTEGER DEFAULT 0"),
@@ -330,6 +331,7 @@ class HubStore:
 
         hosting_platform = str(info.get("hosting_platform", "")).strip()[:40]
         public_url = str(info.get("public_url", "")).strip()[:300]
+        deploy_url = str(info.get("deploy_url", "")).strip()[:300]
         git_repo = str(info.get("git_repo", "")).strip()[:300]
         git_branch = str(info.get("git_branch", "")).strip()[:80]
         port = int(info.get("port", 0) or 0)
@@ -352,11 +354,11 @@ class HubStore:
                     INSERT INTO agents (
                         agent_id, project_name, hostname, cwd, os, python, pid,
                         supervisor_mode, status, token_hash, pending_token, first_seen, last_seen,
-                        hosting_platform, public_url, git_repo, git_branch, port, project_type,
+                        hosting_platform, public_url, deploy_url, git_repo, git_branch, port, project_type,
                         detected_services_json, quick_links_json, capabilities_json, agent_version,
                         last_ram_used_mb, last_ram_limit_mb, last_ram_pct, is_static
                     )
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
                     """,
                     (
                         agent_id,
@@ -374,6 +376,7 @@ class HubStore:
                         now,
                         hosting_platform,
                         public_url,
+                        deploy_url,
                         git_repo,
                         git_branch,
                         port,
@@ -414,7 +417,7 @@ class HubStore:
                     UPDATE agents SET
                         project_name=?, hostname=?, cwd=?, os=?, python=?,
                         pid=?, supervisor_mode=?, last_seen=?,
-                        hosting_platform=?, public_url=?, git_repo=?, git_branch=?,
+                        hosting_platform=?, public_url=?, deploy_url=?, git_repo=?, git_branch=?,
                         port=?, project_type=?, detected_services_json=?,
                         quick_links_json=?, capabilities_json=?, agent_version=?,
                         last_ram_used_mb=?, last_ram_limit_mb=?, last_ram_pct=?,
@@ -432,6 +435,7 @@ class HubStore:
                         now,
                         hosting_platform or row["hosting_platform"] or "",
                         public_url or row["public_url"] or "",
+                        deploy_url or row["deploy_url"] or "",
                         git_repo or row["git_repo"] or "",
                         git_branch or row["git_branch"] or "",
                         port or int(row["port"] or 0),
@@ -744,6 +748,7 @@ class HubStore:
                             UPDATE agents SET
                                 hosting_platform=CASE WHEN ?!='' THEN ? ELSE hosting_platform END,
                                 public_url=CASE WHEN ?!='' THEN ? ELSE public_url END,
+                                deploy_url=CASE WHEN ?!='' THEN ? ELSE deploy_url END,
                                 git_repo=CASE WHEN ?!='' THEN ? ELSE git_repo END,
                                 project_type=CASE WHEN ?!='' THEN ? ELSE project_type END,
                                 detected_services_json=?,
@@ -754,6 +759,7 @@ class HubStore:
                             (
                                 str(meta_d.get("hosting_platform", "")), str(meta_d.get("hosting_platform", "")),
                                 str(meta_d.get("public_url", "")), str(meta_d.get("public_url", "")),
+                                str(meta_d.get("deploy_url", "")), str(meta_d.get("deploy_url", "")),
                                 str(meta_d.get("git_repo", "")), str(meta_d.get("git_repo", "")),
                                 str(meta_d.get("project_type", "")), str(meta_d.get("project_type", "")),
                                 json.dumps(meta_d.get("detected_services") or []),
@@ -843,35 +849,60 @@ _HEALTH_SSL_CTX = ssl.create_default_context()
 
 
 def ping_public_url(url: str, timeout: float = 5.0) -> Tuple[bool, int, int]:
-    """Probes a public HTTP/HTTPS URL with HEAD (fallback GET on 405/501). Returns (ok, status_code, latency_ms)."""
+    """Probes a public HTTP/HTTPS URL accurately using GET (avoids false HEAD 400/405 errors),
+    falling back to /healthz and /health if root returns 400/404/405. Treats 401/403 as alive."""
     target = url.strip()
     if not target:
         return False, 0, 0
     if not target.startswith(("http://", "https://")):
         target = "https://" + target
-    t0 = time.time()
+
+    parsed = urllib.parse.urlsplit(target)
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    candidates = [target]
+    if parsed.path in ("", "/"):
+        for hp in ("/healthz", "/health"):
+            u = base + hp
+            if u not in candidates:
+                candidates.append(u)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; CentralHubHealthMonitor/2.1)",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "identity",
+    }
     ctx = _HEALTH_SSL_CTX if target.startswith("https://") else None
-    for method in ("HEAD", "GET"):
+    last_code = 0
+    last_ms = 0
+
+    for cand in candidates:
+        t0 = time.time()
         try:
-            req = urllib.request.Request(
-                target,
-                headers={"User-Agent": "CentralHubHealthMonitor/2.0"},
-                method=method,
-            )
+            req = urllib.request.Request(cand, headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-                if method == "GET":
-                    resp.read(512)
+                resp.read(512)
                 code = int(getattr(resp, "status", 200) or 200)
-                return (200 <= code < 400), code, int((time.time() - t0) * 1000)
+                ms = int((time.time() - t0) * 1000)
+                if 200 <= code < 400:
+                    return True, code, ms
+                last_code, last_ms = code, ms
         except urllib.error.HTTPError as exc:
-            if method == "HEAD" and exc.code in (405, 501):
-                continue
-            return (200 <= exc.code < 400), int(exc.code), int((time.time() - t0) * 1000)
+            code = int(exc.code)
+            ms = int((time.time() - t0) * 1000)
+            last_code, last_ms = code, ms
+            # Password-protected / auth-gated site is UP and serving HTTP normally
+            if code in (401, 403):
+                return True, code, ms
+            # Server explicitly returned 5xx -> DOWN
+            if code >= 500:
+                return False, code, ms
+            # For 400/404/405 on root, try /healthz and /health next
+            continue
         except Exception:
-            if method == "HEAD":
-                continue
-            return False, 0, int((time.time() - t0) * 1000)
-    return False, 0, int((time.time() - t0) * 1000)
+            last_code, last_ms = 0, int((time.time() - t0) * 1000)
+            return False, 0, last_ms
+
+    return False, last_code, last_ms
 
 
 class HealthMonitor:
@@ -1483,14 +1514,17 @@ function renderHomeGrid() {
     const pi = platInfo(a.hosting_platform);
     const dotCls = a.status === 'revoked' ? 'amber' : (a.online ? 'green' : 'red');
     const url = a.effective_url || '';
+    const deployUrl = (a.deploy_url || '').replace(/\/+$/, '');
+    const showBothUrls = deployUrl && url && deployUrl.toLowerCase() !== url.toLowerCase();
     const qlinks = a.effective_quick_links || [];
     const ramPct = Number(a.last_ram_pct || 0);
     const ramLim = Number(a.last_ram_limit_mb || 0);
     const ramUsed = Number(a.last_ram_used_mb || 0);
     const ramCls = ramPct > 88 ? 'ram-crit' : (ramPct > 75 ? 'ram-warn' : 'ram-ok');
+    const hc = Number(a.last_health_status || 0);
     const healthTxt = a.last_health_ok === 1
-      ? `<span class="badge on">HTTP ${a.last_health_status || 200}${a.last_health_latency_ms ? ' • ' + a.last_health_latency_ms + 'ms' : ''}</span>`
-      : (a.last_health_ok === 0 ? `<span class="badge rev">HTTP DOWN${a.last_health_status ? ' (' + a.last_health_status + ')' : ''}</span>` : '');
+      ? `<span class="badge on">HTTP ${hc || 200}${(hc===401||hc===403)?' Auth':''}${a.last_health_latency_ms ? ' • ' + a.last_health_latency_ms + 'ms' : ''}</span>`
+      : (a.last_health_ok === 0 ? `<span class="badge rev">${hc ? 'HTTP ' + hc : 'OFFLINE / DOWN'}</span>` : '');
 
     const svcs = (a.detected_services || []).map(s => `<span class="svc-tag">${esc(s)}</span>`).join('');
 
@@ -1511,6 +1545,7 @@ function renderHomeGrid() {
       }
     }
 
+    const deployBtn = showBothUrls ? `<a class="btn" href="${esc(deployUrl)}" target="_blank" rel="noopener">Deploy URL</a>` : '';
     const repoBtn = a.git_repo ? `<a class="btn" href="${esc(a.git_repo)}" target="_blank" rel="noopener">GitHub Repo</a>` : '';
     const pingUrlBtn = url ? `<button onclick="pingProjectUrl('${esc(a.agent_id)}',this)">Ping URL</button>` : '';
 
@@ -1539,6 +1574,12 @@ function renderHomeGrid() {
           ${svcs}
         </div>
 
+        ${(url || deployUrl) ? `
+          <div class="muted" style="font-size:11px;display:flex;flex-direction:column;gap:2px;background:#0b0f17;padding:6px 8px;border-radius:8px;border:1px solid #1f2937">
+            ${url ? `<div><strong style="color:#93c5fd">${showBothUrls ? 'Public/Worker:' : 'URL:'}</strong> <a href="${esc(url)}" target="_blank" rel="noopener" style="color:#cbd5e1;text-decoration:none">${esc(url)}</a></div>` : ''}
+            ${showBothUrls ? `<div><strong style="color:#34d399">Deploy URL:</strong> <a href="${esc(deployUrl)}" target="_blank" rel="noopener" style="color:#cbd5e1;text-decoration:none">${esc(deployUrl)}</a></div>` : ''}
+          </div>` : ''}
+
         ${!a.is_static ? `
           <div class="ram-wrap">
             <div class="row">
@@ -1552,6 +1593,7 @@ function renderHomeGrid() {
 
         <div class="actions-bar">
           ${siteBtn}
+          ${deployBtn}
           ${repoBtn}
           ${!a.is_static ? `<button onclick="openAgentTab('${esc(a.agent_id)}','logs')">Live Logs</button>` : ''}
           ${!a.is_static ? `<button onclick="openAgentTab('${esc(a.agent_id)}','cmd')">Control Panel</button>` : ''}
