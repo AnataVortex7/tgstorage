@@ -33,8 +33,10 @@ Main Hub Routes to add on https://dangerous-pet-mpsc-7c9b4b98.koyeb.app :
 
 from __future__ import annotations
 
+import re
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import platform
@@ -81,24 +83,71 @@ def _log(msg: str) -> None:
         sys.stderr.flush()
 
 
+def _id_proof(agent_id: str) -> str:
+    """Proof that this is the same server, made from a secret it already has.
+
+    The secret itself is never sent. "manual" means there is no secret, so the
+    Hub asks for approval again after a restart.
+    """
+    for key in ("HUB_TOKEN", "BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "SESSION_KEY",
+                "SECRET_KEY", "API_HASH", "TG_API_HASH", "MONGO_URI", "MONGODB_URI"):
+        secret = os.environ.get(key, "").strip()
+        if secret:
+            return hmac.new(secret.encode("utf-8"), f"hub-agent-proof:{agent_id}".encode("utf-8"),
+                            hashlib.sha256).hexdigest()
+    return "manual"
+
+
 def _get_or_create_agent_id() -> str:
-    """Returns a stable per-container/project agent_id without touching git files."""
+    """Returns an agent_id that stays the same across restarts, redeploys and IP changes.
+
+    Order: HUB_AGENT_ID env > hash of the deploy URL > random id saved on disk (no URL).
+    """
     env_id = os.environ.get("HUB_AGENT_ID", "").strip()
     if env_id:
         return env_id
 
+    # Platform URLs first. RENDER is last because an old RENDER_EXTERNAL_URL can be
+    # left over after moving a service to another platform.
+    for key in (
+        "KOYEB_PUBLIC_DOMAIN",
+        "SPACE_HOST",
+        "RAILWAY_PUBLIC_DOMAIN",
+        "RENDER_EXTERNAL_URL",
+        "HUB_PUBLIC_URL",
+        "WEB_URL",
+        "PUBLIC_URL",
+    ):
+        url = os.environ.get(key, "").strip().lower()
+        url = url.split("://", 1)[-1].rstrip("/")
+        if url:
+            # HUB_TOKEN (if set) keys the hash, so the id cannot be guessed from the URL.
+            secret = os.environ.get("HUB_TOKEN", "").strip()
+            digest = hashlib.sha256(f"{secret}\n{url}".encode("utf-8")).hexdigest()[:16]
+            label = re.sub(r"[^a-z0-9-]+", "-", url.split(".", 1)[0])[:40]
+            return f"{label}-{digest}"
+
+    # No URL (PC / VPS): keep a random id in a place that survives a reboot (not /tmp).
     root_hash = hashlib.sha256(str(PROJECT_ROOT).encode("utf-8")).hexdigest()[:10]
-    id_file = Path(tempfile.gettempdir()) / f".hub_agent_id_{root_hash}"
-    try:
-        if id_file.exists():
-            saved = id_file.read_text(encoding="utf-8").strip()
-            if saved:
-                return saved
-        new_id = f"{PROJECT_NAME}-{socket.gethostname()[:12]}-{uuid.uuid4().hex[:6]}"
-        id_file.write_text(new_id, encoding="utf-8")
-        return new_id
-    except Exception:
-        return f"{PROJECT_NAME}-{uuid.uuid4().hex[:8]}"
+    name = f".hub_agent_id_{root_hash}"
+    old_file = Path(tempfile.gettempdir()) / name
+    places = [Path("/data") / name, Path.home() / name, PROJECT_ROOT / name]
+    saved = ""
+    for f in places + [old_file]:
+        try:
+            saved = f.read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+        if saved:
+            break
+    new_id = saved or f"{PROJECT_NAME}-{uuid.uuid4().hex[:12]}"
+    for f in places:
+        try:
+            f.write_text(new_id, encoding="utf-8")
+            break
+        except Exception:
+            continue
+    return new_id
 
 
 def resolve_path(path_str: str) -> Path:
@@ -258,6 +307,7 @@ class HubAgent:
         }
         if HUB_TOKEN:
             payload["token"] = HUB_TOKEN
+        payload["id_proof"] = _id_proof(self.agent_id)
 
         res = self._request("POST", "/api/agent/register", payload=payload, timeout=15.0)
         status = res.get("status", "")

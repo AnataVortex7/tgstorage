@@ -166,6 +166,7 @@ def _normalize_quick_links(raw: Any) -> List[Dict[str, str]]:
 # PERSISTENT SQLITE STORE (Thread-Safe + Idempotent Schema Migrations)
 # ==============================================================================
 _AGENT_EXTRA_COLUMNS: List[Tuple[str, str]] = [
+    ("id_proof", "TEXT DEFAULT ''"),
     ("hosting_platform", "TEXT DEFAULT ''"),
     ("public_url", "TEXT DEFAULT ''"),
     ("deploy_url", "TEXT DEFAULT ''"),
@@ -346,6 +347,20 @@ class HubStore:
 
         with self._lock, self._conn() as conn:
             row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            proof = str(info.get("id_proof", "")).strip()[:128]
+            if proof and proof != "manual":
+                proof = _hash_token(proof)
+            saved_proof = (row["id_proof"] if row is not None else "") or ""
+            if saved_proof and not auto_ok:
+                if saved_proof != "manual":
+                    # Same ID but no matching proof: give nothing and change nothing.
+                    if not hmac.compare_digest(saved_proof, proof):
+                        return {"status": "pending"}
+                elif row["status"] == "approved" and not row["pending_token"]:
+                    # No secret to check, so the admin has to approve again.
+                    conn.execute("UPDATE agents SET status='pending', token_hash=NULL, last_seen=? WHERE agent_id=?", (now, agent_id))
+                    return {"status": "pending"}
+
             if row is None:
                 status = "approved" if auto_ok else "pending"
                 raw_sess = secrets.token_urlsafe(36) if status == "approved" else None
@@ -450,6 +465,9 @@ class HubStore:
                         agent_id,
                     ),
                 )
+
+            if proof and (row is None or auto_ok):
+                conn.execute("UPDATE agents SET id_proof=? WHERE agent_id=?", (proof, agent_id))
 
             if status == "approved" and raw_sess:
                 sync_rows = conn.execute(
@@ -616,6 +634,7 @@ class HubStore:
                 d = dict(r)
                 d.pop("token_hash", None)
                 d.pop("pending_token", None)
+                d.pop("id_proof", None)
                 is_static = bool(d.get("is_static"))
                 d["is_static"] = is_static
                 d["detected_services"] = _safe_json_loads(d.pop("detected_services_json", "[]"), [])
