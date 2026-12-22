@@ -131,3 +131,25 @@ from tgmongo import MongoClient, AsyncIOMotorClient, GridFS, GridFSBucket
 * `$text` मध्ये stemming नाही. geo आणि text query सगळे documents तपासतात.
 * `watch()` polling करतो; `operationType` फक्त `upsert` / `delete`; मागचे 1000 बदल ठेवतो.
 * Transaction चालू असताना त्या token वरचे बाकी writes थांबतात (३०s idle / ६०s एकूण नंतर rollback).
+
+## Bot मधून backup आणि setup
+
+**Backup:** Bot → token card → **🍃 Backup your MongoDB** → URL पाठवा → DB निवडा (`1,3,2,4`, `2-4`, `all`).
+
+**दुसऱ्या project मध्ये:**
+
+1. `tgmongo.py` project मध्ये ठेवा (token card वरचं **📥 tgmongo.py** button) आणि `pip install pymongo`.
+2. Env मध्ये `tgdb+https://TOKEN@YOUR_SERVER` टाका. Variable चं नाव कोणतंही चालतं (उदा. आधीचं `MONGO_URL`), फक्त value बदला.
+3. Code:
+
+```python
+from tgmongo import MongoClient          # आधी: from pymongo import MongoClient
+client = MongoClient(os.environ["MONGO_URL"])
+db = client["mydb"]
+```
+
+किंवा imports न बदलता app च्या सुरुवातीला `import tgmongo; tgmongo.install()`. त्यानंतर `tgdb+` value tgmongo कडे आणि `mongodb://` value खऱ्या pymongo कडे जाते.
+
+* `MongoClient()` ला URL न देता वापरलं तर `tgmongo` क्रमाने `MONGO_URI`, `MONGODB_URI`, `TGDB_URI`, `TGBAK_TOKEN` वाचतो (`MONGO_URL` नाही).
+* URL च्या शेवटी `/dbname` लावू नका.
+* tgstorage server च्या स्वतःच्या `MONGO_URI` मध्ये खरा MongoDB URL तसाच ठेवा.

@@ -1,3 +1,5 @@
+import mongo_bot
+import sys
 import token_manager
 """
 Render server = मूक मध्यस्थ (silent middleman) + Telegram admin bot.
@@ -67,7 +69,7 @@ if ADMIN_TOTP_SECRET:
         raise RuntimeError('ADMIN_TOTP_SECRET चुकीचा आहे (base32 अक्षरं A-Z आणि 2-7 हवीत)')
 STEALTH_TRIGGER = os.environ.get('STEALTH_TRIGGER', '').strip()          # असेल तर अनोळखीला उत्तरच नाही
 STEPUP_SECS = int(float(os.environ.get('STEPUP_MINUTES', '10')) * 60)
-SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl', 'kn', 'kg', 'ky', 'kz', 'wy'}                            # यासाठी ताजा 2FA code लागतो
+SENSITIVE = {'t', 'u', 'ua', 'n', 'bk', 'ar', 'aa', 'tg', 'tr', 'tx', 'sl', 'kn', 'kg', 'ky', 'kz', 'wy', 'dm'}                            # यासाठी ताजा 2FA code लागतो
 KOYEB_DEFAULT = [os.environ.get('KOYEB_URL', '').rstrip('/')]
 AGENT_MASTER = os.environ.get('AGENT_MASTER') or hashlib.sha256(
     f'agent|{COLAB_SECRET}|{TG_TOKEN}'.encode()).hexdigest()
@@ -489,6 +491,8 @@ def tk_view(tok):
          {'text': '10 GB', 'callback_data': f'ks:{tok}:10240'},
          {'text': '50 GB', 'callback_data': f'ks:{tok}:51200'},
          {'text': '✏️', 'callback_data': f'kc:{tok}'}],
+        [{'text': '🍃 Backup your MongoDB (या DB मध्ये)', 'callback_data': f'dm:{tok}'}],
+        [{'text': '📥 tgmongo.py (दुसऱ्या project साठी)', 'callback_data': f'df:{tok}'}],
         [{'text': '♻️ Rotate token (नवा token, backups तसेच)', 'callback_data': f'kr:{tok}'}],
         [{'text': '🔄 Refresh', 'callback_data': f'kv:{tok}'}, {'text': '🗑 Revoke', 'callback_data': f'kx:{tok}'}],
         [{'text': '⬅️ Tokens', 'callback_data': 'kl'}]]}
@@ -511,6 +515,10 @@ def tk_callback(uid, chat, mid, parts, ans):
         ans('Token सापडला नाही', True); return True
     if kind == 'kv':
         ans(); show(chat, mid, *tk_view(arg)); return True
+    if kind == 'dm':
+        ans(); mongo_bot.ask_url(sys.modules[__name__], uid, chat, arg); return True
+    if kind == 'df':
+        ans('📥 File पाठवतोय'); mongo_bot.send_client(sys.modules[__name__], chat); return True
     if kind == 'kg':
         ans('✅ Guide पाठवतोय'); _send_token_guide(chat, t); return True
     if kind == 'kq':
@@ -599,8 +607,10 @@ def on_callback(cbid, uid, chat, mid, data):
         ans('🔑 2FA code लागतो')
         tg('sendMessage', chat_id=chat, text='🔑 सुरक्षेसाठी Authenticator app मधला 6 अंकी code पाठवा.\nरद्द: /cancel')
         return
-    if kind in ('kl', 'kn', 'kv', 'kg', 'kq', 'ks', 'kc', 'kx', 'ky', 'kr', 'kz') and tk_callback(uid, chat, mid, parts, ans):
+    if kind in ('kl', 'kn', 'kv', 'kg', 'kq', 'ks', 'kc', 'kx', 'ky', 'kr', 'kz', 'dm', 'df') and tk_callback(uid, chat, mid, parts, ans):
         return
+    if kind in ('dt', 'da', 'dg', 'dx'):
+        mongo_bot.callback(sys.modules[__name__], uid, chat, mid, parts, ans); return
     if kind == 'rgl':
         ans(); t, kb = rg_list_view(); show(chat, mid, t, kb); return
     if kind == 'rg':
@@ -852,6 +862,20 @@ def _send_token_guide(chat, tok_info, new=False):
         "<b>App मधून वापरा:</b>",
         f"<pre>curl -fsSL {u}/hapi/db/client -o tgmongo.py\nfrom tgmongo import TGDB\ndb = TGDB(token=\"...\")\ndb.users.insert_one({{\"name\": \"A\"}})</pre>"]))
 
+    tg("sendMessage", chat_id=chat, parse_mode="HTML", disable_web_page_preview=True, text="\n".join([
+        "⚙️ <b>दुसऱ्या project मध्ये setup</b>", "",
+        "<b>1️⃣ File project folder मध्ये ठेवा</b>",
+        f"<pre>curl -fsSL {u}/hapi/db/client -o tgmongo.py\npip install pymongo</pre>",
+        "<b>2️⃣ Env मध्ये URL टाका</b> (नाव कोणतंही चालेल: MONGO_URL, MONGO_URI, TGDB_URI…)",
+        f"<pre>MONGO_URL=tgdb+{esc(web_url.replace('://', '://' + t + '@', 1))}</pre>",
+        "<b>3️⃣ Code मध्ये फक्त import बदला</b>",
+        "<pre>import os\nfrom tgmongo import MongoClient   # आधी: from pymongo import MongoClient\n\n"
+        "client = MongoClient(os.environ[\"MONGO_URL\"])\ndb = client[\"mydb\"]   # backup घेतलेल्या DB चं नाव</pre>",
+        "किंवा imports न बदलता, app च्या अगदी सुरुवातीला:",
+        "<pre>import tgmongo\ntgmongo.install()</pre>",
+        "ℹ️ URL च्या शेवटी /dbname लावू नका. DB चं नाव <code>client[\"mydb\"]</code> मध्ये द्या.",
+        "⚠️ या URL मध्ये token आहे — GitHub वर टाकू नका."]))
+
 
 def token_cmd(chat, text):
     """
@@ -1017,6 +1041,8 @@ def on_message(uid, chat, text, mid=None):
         tg('sendMessage', chat_id=chat, text='🚪 Logout झालं. परत login साठी password लागेल.'); return
     if text in ('/cancel',):
         PENDING.pop(uid, None)
+        if not mongo_bot.SESS.get(uid, {}).get('running'):
+            mongo_bot.SESS.pop(uid, None)
         tg('sendMessage', chat_id=chat, text='रद्द केलं.'); return
     pend = PENDING.get(uid)
     if pend and pend[0] == 'otp':
@@ -1036,6 +1062,10 @@ def on_message(uid, chat, text, mid=None):
             PENDING[uid] = pend[:4] + (tries,)
             tg('sendMessage', chat_id=chat, text=f'❌ चुकीचा code. {3 - tries} प्रयत्न बाकी (किंवा /cancel).')
         return
+    if pend and pend[0] == 'mdburl' and text and not text.startswith('/'):
+        mongo_bot.got_url(sys.modules[__name__], uid, chat, text, mid); return
+    if pend and pend[0] == 'mdbpick' and text and not text.startswith('/'):
+        mongo_bot.got_pick(sys.modules[__name__], uid, chat, text); return
     if pend and pend[0] == 'ktnew' and text and not text.startswith('/'):
         bits = text.split()
         limit_mb = int(bits[1]) if len(bits) > 1 and bits[1].isdigit() else 10240
