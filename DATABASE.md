@@ -93,3 +93,41 @@ curl -s "https://YOUR_SERVER/hapi/db/find?relaxed=1" -H "Authorization: Bearer $
 * Backup group मधले / website वरचे `db_….tgdb` files **delete करू नका** — तोच तुमचा database आहे.
 * Token **Revoke** केला तर त्या database चा access कायमचा जातो.
 * Telegram चा account वाचावा म्हणून writes एकत्र करून upload होतात आणि FloodWait आला तर थांबतो. तरी खूप मोठा/सतत write load या साठी योग्य नाही.
+
+## सोपा मार्ग: एकच script + pymongo सारखं client
+
+**१. Backup** (तुमच्या PC वर):
+```bash
+pip install pymongo
+curl -fsSL https://YOUR_SERVER/hapi/db/script -o mongo2tg.py
+python mongo2tg.py        # MongoDB URL -> database निवडा (किंवा all) -> backup URL + token
+```
+
+**२. Project मध्ये बदल:**
+```bash
+curl -fsSL https://YOUR_SERVER/hapi/db/client -o tgmongo.py
+```
+```python
+from tgmongo import MongoClient            # आधी: from pymongo import MongoClient
+client = MongoClient(os.environ["TGDB_URI"])   # tgdb+https://bk_tok_...@YOUR_SERVER
+users = client["shop"]["users"]            # बाकी code तोच
+```
+
+चालतं: CRUD, `create_index` (unique / TTL / compound / sparse / partial), `aggregate`, `bulk_write`,
+transactions (`start_session`), `GridFS` / `GridFSBucket`, async (`AsyncMongoClient` / `AsyncIOMotorClient`, Python 3.9+).
+
+```python
+from tgmongo import MongoClient, AsyncIOMotorClient, GridFS, GridFSBucket
+# import pymongo चे UpdateOne, InsertOne, IndexModel, DuplicateKeyError, BulkWriteError तसेच राहतात
+```
+
+आणखी: positional update (`$`, `$[]`, `array_filters`), `$min/$max/$mul/$pop/$pullAll/$bit/$currentDate`,
+`$expr/$type/$mod`, `$text`, geo (`$near`, `$geoWithin`), `$lookup` pipeline, `$unionWith`, `$bucket`, `$out`,
+`$merge`, `watch()`, `rename`, `drop_database`.
+
+**मर्यादा**
+* `$where` / `$function` नाहीत (server वर कोणताही code चालवता येईल).
+* collation, schema validator, capped / time-series collection, users/roles, `$graphLookup`, `$setWindowFields`, map_reduce नाहीत.
+* `$text` मध्ये stemming नाही. geo आणि text query सगळे documents तपासतात.
+* `watch()` polling करतो; `operationType` फक्त `upsert` / `delete`; मागचे 1000 बदल ठेवतो.
+* Transaction चालू असताना त्या token वरचे बाकी writes थांबतात (३०s idle / ६०s एकूण नंतर rollback).
