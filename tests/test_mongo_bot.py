@@ -49,6 +49,9 @@ class MongoBotTest(unittest.TestCase):
         count = lambda c: engine.run("tok", "count", {"collection": c}, 1 << 30)["count"]
         self.assertEqual(count("shop.users"), 1200)
         self.assertEqual(count("other.x"), 0)
+        report = mongo_bot.db_report(hub, "tok")
+        self.assertIn("users — 1200", report)
+        self.assertIn("<b>shop</b>", report)
         text = sent[-1]["text"]
         self.assertIn("Documents: 1200", text)
         self.assertIn("Telegram वर save झालं", text, text)

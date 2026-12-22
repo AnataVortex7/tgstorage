@@ -492,6 +492,7 @@ def tk_view(tok):
          {'text': '50 GB', 'callback_data': f'ks:{tok}:51200'},
          {'text': '✏️', 'callback_data': f'kc:{tok}'}],
         [{'text': '🍃 Backup your MongoDB (या DB मध्ये)', 'callback_data': f'dm:{tok}'}],
+        [{'text': '🗄 Database backup पहा', 'callback_data': f'dv:{tok}'}],
         [{'text': '📥 tgmongo.py (दुसऱ्या project साठी)', 'callback_data': f'df:{tok}'}],
         [{'text': '♻️ Rotate token (नवा token, backups तसेच)', 'callback_data': f'kr:{tok}'}],
         [{'text': '🔄 Refresh', 'callback_data': f'kv:{tok}'}, {'text': '🗑 Revoke', 'callback_data': f'kx:{tok}'}],
@@ -517,6 +518,8 @@ def tk_callback(uid, chat, mid, parts, ans):
         ans(); show(chat, mid, *tk_view(arg)); return True
     if kind == 'dm':
         ans(); mongo_bot.ask_url(sys.modules[__name__], uid, chat, arg); return True
+    if kind == 'dv':
+        ans('⏳ बघतोय…'); mongo_bot.show_db(sys.modules[__name__], chat, arg); return True
     if kind == 'df':
         ans('📥 File पाठवतोय'); mongo_bot.send_client(sys.modules[__name__], chat); return True
     if kind == 'kg':
@@ -607,7 +610,7 @@ def on_callback(cbid, uid, chat, mid, data):
         ans('🔑 2FA code लागतो')
         tg('sendMessage', chat_id=chat, text='🔑 सुरक्षेसाठी Authenticator app मधला 6 अंकी code पाठवा.\nरद्द: /cancel')
         return
-    if kind in ('kl', 'kn', 'kv', 'kg', 'kq', 'ks', 'kc', 'kx', 'ky', 'kr', 'kz', 'dm', 'df') and tk_callback(uid, chat, mid, parts, ans):
+    if kind in ('kl', 'kn', 'kv', 'kg', 'kq', 'ks', 'kc', 'kx', 'ky', 'kr', 'kz', 'dm', 'df', 'dv') and tk_callback(uid, chat, mid, parts, ans):
         return
     if kind in ('dt', 'da', 'dg', 'dx'):
         mongo_bot.callback(sys.modules[__name__], uid, chat, mid, parts, ans); return

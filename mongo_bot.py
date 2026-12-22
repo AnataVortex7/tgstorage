@@ -38,6 +38,43 @@ def parse_pick(text, total):
     return out or None
 
 
+def db_report(hub, token):
+    """What is stored in this token's database (the file backups list does not include it)."""
+    s = {"token": token}
+    st = _op(hub, s, "status", {})
+    names = _op(hub, s, "collections", {})["collections"]
+    if not names:
+        return "🗄 या token मध्ये अजून database backup नाही."
+    dbs = {}
+    for name in names:
+        db, _, coll = name.partition(".")
+        if not coll:                                        # collection written without a database name
+            db, coll = "(DB नाव नाही)", name
+        dbs.setdefault(db, []).append((coll, _op(hub, s, "count", {"collection": name})["count"]))
+    lines = ["🗄 <b>Database backup</b>",
+             f"Documents: {st['documents']} · {_mb(st['bytes'])} / {_mb(st['limit_bytes'])}",
+             "Telegram वर: " + ("✅ save झालं" if st["on_telegram"] else "⏳ अजून upload बाकी")]
+    for db, colls in sorted(dbs.items()):
+        lines += ["", f"📁 <b>{html.escape(db)}</b> ({len(colls)} collections)"]
+        lines += [f"  • {html.escape(c)} — {n}" for c, n in colls]
+    text = ""
+    for line in lines:
+        if len(text) + len(line) > 3800:
+            return text + "… आणखी आहेत"
+        text += line + "\n"
+    return text
+
+
+def show_db(hub, chat, token):
+    def work():                                             # may first download from Telegram: not in the bot loop
+        try:
+            text = db_report(hub, token)
+        except Exception as e:
+            text = f"❌ Database वाचता आला नाही: {_clean(e)}"
+        hub.tg("sendMessage", chat_id=chat, parse_mode="HTML", text=text)
+    threading.Thread(target=work, daemon=True).start()
+
+
 def send_client(hub, chat):
     """tgmongo.py = the file another project needs to use this database."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "files", "tgmongo.py")
