@@ -556,12 +556,10 @@ def cache_usage():
     return used, n
 
 def ensure_room(need, min_free=256 << 20, max_gb=None, evict=True):
-    """True if `need` more bytes fit in the cache (cap TOKEN_DISK_GB, default 13) AND the real disk keeps `min_free`
+    """True if `need` more bytes fit in the cache (cap TOKEN_DISK_GB, default 70 % of the disk) AND the real disk keeps `min_free`
     free. With evict=True the least recently used SYNCED files are deleted until it fits (unsynced files, pinned files
     and transfers in progress are never touched). evict=False only answers the question."""
-    if max_gb is None:
-        max_gb = _env_float("TOKEN_DISK_GB", 13.0)
-    max_bytes = int(max_gb * (1 << 30))
+    max_bytes = cache_cap_bytes() if max_gb is None else int(max_gb * (1 << 30))
     need = int(need)
     if need > max_bytes:
         return False                                 # can never be cached: caller streams it straight from Telegram
@@ -607,16 +605,14 @@ def ensure_room(need, min_free=256 << 20, max_gb=None, evict=True):
 def check_and_clean_disk(max_disk_gb=None, ttl_seconds=None):
     """
     Safety net for the local cache directory (ensure_room() already evicts on demand):
-    1. Optional TTL: env TOKEN_CACHE_TTL_H hours (default 0 = OFF -> files stay until the disk cap is reached).
-    2. If the cache is above max_disk_gb (env TOKEN_DISK_GB, default 13) it is pruned to 90 %:
+    1. TTL: synced files unused for CACHE_DAYS (default 30; env TOKEN_CACHE_TTL_H overrides, 0 = off).
+    2. If the cache is above the cap (TOKEN_DISK_GB, default 70 % of the disk) it is pruned to 90 %:
        synced files first (least recently used first), unsynced ones only as a last resort.
     Telegram references (tg_msg_id) are kept, so a restore can always re-download from Telegram.
     Pinned files and in-progress transfers (*.part, younger than 6 h) are never touched.
     """
-    if max_disk_gb is None:
-        max_disk_gb = _env_float("TOKEN_DISK_GB", 13.0)
     if ttl_seconds is None:
-        ttl_seconds = _env_float("TOKEN_CACHE_TTL_H", 0.0) * 3600
+        ttl_seconds = _env_float("TOKEN_CACHE_TTL_H", _env_float("CACHE_DAYS", 30.0) * 24) * 3600
     with _lock:
         _ensure_loaded()
         if not os.path.isdir(CACHE_DIR):
@@ -624,7 +620,7 @@ def check_and_clean_disk(max_disk_gb=None, ttl_seconds=None):
         now = time.time()
         owner = _owners()
         files, total = _scan_cache(now)
-        max_bytes = int(max_disk_gb * (1 << 30))
+        max_bytes = cache_cap_bytes() if max_disk_gb is None else int(max_disk_gb * (1 << 30))
         target = int(max_bytes * 0.9)
         touched = set()
 
@@ -669,6 +665,43 @@ def check_and_clean_disk(max_disk_gb=None, ttl_seconds=None):
         for tok in touched:
             _persist(tok)
 
+
+# ── database (tgdb) id per token: stable across /rotatetoken ────────────────
+def db_id(token_str):
+    """Database id of this token (created on first use). None if it could not be saved durably."""
+    with _lock:
+        _ensure_loaded()
+        info = _tokens.get(token_str)
+        if not info:
+            return None
+        if not info.get("db_id"):
+            info["db_id"] = secrets.token_hex(16)
+            _persist(token_str)
+        if _uri() and token_str in _dirty:
+            return None
+        return info["db_id"]
+
+def db_owner(dbid):
+    """Current token string that owns this database, or None (revoked)."""
+    with _lock:
+        _ensure_loaded()
+        for tok, info in _tokens.items():
+            if info.get("db_id") == dbid:
+                return tok
+    return None
+
+def cache_cap_bytes():
+    """Local file cache limit: TOKEN_DISK_GB if set, else CACHE_PERCENT (default 70) of the disk."""
+    gb = _env_float("TOKEN_DISK_GB", 0.0)
+    if gb > 0:
+        return int(gb * (1 << 30))
+    try:
+        total = shutil.disk_usage(CACHE_DIR).total
+    except OSError:
+        return 13 << 30
+    if _env_float("DISK_LIMIT_MB", 0.0) > 0:                 # plan limit smaller than the host disk
+        total = min(total, int(_env_float("DISK_LIMIT_MB", 0.0)) << 20)
+    return int(total * _env_float("CACHE_PERCENT", 70.0) / 100)
 
 # ── restore state per token (shown in the bot: running / ok / failed + why) ──────────────────────────────────────
 RESTORE_HIST = 15

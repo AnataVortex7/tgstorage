@@ -845,6 +845,12 @@ def _send_token_guide(chat, tok_info, new=False):
         "• <code>tgbak backup</code> संपल्यावर Telegram वर सुरक्षित होईपर्यंत थांबतो (🔒 दिसलं की server restart झाला तरी restore होतो).\n• Restore: server restart / disk पुसली तरी backup Telegram मधून आपोआप server disk वर घेऊन लगेच stream सुरू होतो (speed थोडी कमी, पण पूर्ण restore होतो).</i>"]
     tg("sendMessage", chat_id=chat, text="\n".join(head), parse_mode="HTML")
     tg("sendMessage", chat_id=chat, text="\n".join(guide), parse_mode="HTML", disable_web_page_preview=True)
+    tg("sendMessage", chat_id=chat, parse_mode="HTML", disable_web_page_preview=True, text="\n".join([
+        "🗄 <b>हाच token MongoDB सारख्या database साठी</b>", "",
+        "<b>MongoDB चा data इथे आणा:</b>",
+        f"<pre>pip install pymongo\ncurl -fsSL {u}/hapi/db/script -o mongo2tg.py\nexport TGBAK_TOKEN={t}\npython3 mongo2tg.py --uri \"mongodb+srv://USER:PASS@HOST\" --db mydb</pre>",
+        "<b>App मधून वापरा:</b>",
+        f"<pre>curl -fsSL {u}/hapi/db/client -o tgmongo.py\nfrom tgmongo import TGDB\ndb = TGDB(token=\"...\")\ndb.users.insert_one({{\"name\": \"A\"}})</pre>"]))
 
 
 def token_cmd(chat, text):

@@ -21,7 +21,10 @@ services:
       SECRET_KEY: "CHANGE_THIS_RANDOM_64_CHARS"
       SESSION_KEY: "GENERATE_ME"           # REQUIRED Fernet key: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
       RG_SECRET: ""                        # ReelGuard APK shared secret (24+ random chars: openssl rand -hex 24). Empty = ReelGuard disabled
-      MONGO_URI: ""                        # Atlas URI (MONGODB_URI also works)
+      MONGO_URI: ""                        # Atlas URI (MONGODB_URI also works). Needed for tokens + database on ephemeral disks
+      DB_MASTER_KEY: ""                    # database encryption key (empty = SESSION_KEY is used). Set once, never change
+      CACHE_PERCENT: "70"                  # local cache: max % of the disk
+      CACHE_DAYS: "30"                     # local cache: drop copies unused for this many days
       BACKUP_GROUP_ID: "-100XXXXXXXXXX"
       OWNER_CHAT_ID: "YOUR_TELEGRAM_USER_ID"
       TAILSCALE_AUTHKEY: ""                # optional: same key as the hermes terminal -> enables the Machines page (/machines)

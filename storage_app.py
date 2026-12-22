@@ -1,4 +1,5 @@
 import token_manager
+import tgdb
 """
 Telegram Backup Browser — storage_app.py  (merged build: runs inside the same process/bot as Worker Hub, see app.py)
 Browse files backed up to Telegram groups (forum topics = folders) from any browser.
@@ -581,6 +582,14 @@ def _on_sigterm(signum, frame):
     ran first, the platform killed us before the lock was freed, and the new instance waited 60-90 s
     (files / commands dead during that time)."""
     print("[shutdown] SIGTERM — stopping Telegram clients, releasing lock", flush=True)
+    try:
+        engine = globals().get("_db_engine")
+        if engine:                       # pending database writes go to Telegram before the client stops
+            t = threading.Thread(target=engine.flush_all, args=(15,), daemon=True)
+            t.start()
+            t.join(16)
+    except Exception as e:
+        print(f"[shutdown] db flush: {e}", flush=True)
     try:
         if _tg_loop:
             for c in (_tg_user, _tg_client):
@@ -5760,7 +5769,7 @@ def debug_snapshot():
                         "idle_s": int(time.time() - st["ts"])})
     return {"telegram_ready": _tg_ready.is_set(), "indexer": dict(_index_status), "disk": disk,
             "cache_mb": used >> 20, "cache_files": nfiles,
-            "cache_cap_gb": os.environ.get("TOKEN_DISK_GB", "13"),
+            "cache_cap_gb": round(token_manager.cache_cap_bytes() / (1 << 30), 1),
             "downloads": dls, "uploads_in_progress": len(_UPLOADS)}
 
 @app.route("/hapi/rclone/client", methods=["GET"])
@@ -5773,6 +5782,65 @@ def hapi_rclone_client():
         return jsonify({"ok": False, "msg": "client script missing on server"}), 404
     base = (os.environ.get("WEB_URL") or request.host_url).rstrip("/")
     return Response(src.replace("__DEFAULT_URL__", base), mimetype="text/x-python")
+
+# ── MongoDB-like database on the same tokens (see tgdb.py / DATABASE.md) ──
+def _db_upload(token, path, name):
+    gid = _resolve_backup_gid()
+    info = token_manager.get_token(token)
+    if not gid or not info:
+        raise IOError("backup group not configured")
+    t_name = info.get("topic_name") or f"backup-{info['name']}"
+    tid, _ = _get_or_create_folder_topic(gid, t_name)
+
+    async def _up():
+        kw = dict(file_name=name, force_document=True, caption=f"🗄 DB [{info['name']}] (encrypted)")
+        if tid and tid > 1:
+            kw["message_thread_id"] = tid
+        return (await _tg_client.send_document(gid, path, **kw)).id
+
+    mid = tg(_up(), timeout=3600)
+    db_exec("""INSERT OR IGNORE INTO files (group_id, msg_id, topic_id, folder_path, filename, size, mime_type)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (gid, mid, tid, t_name, name, os.path.getsize(path), "application/octet-stream"))
+    _recount(gid, [tid])
+    _changed(gid)
+    return mid
+
+def _db_download(msg_id, size, path):
+    gid = _resolve_backup_gid()
+    last = None
+    for attempt in range(DL_ATTEMPTS):
+        agen = None
+        try:
+            agen = tg(_stream_open(gid, msg_id, 0, (size + STREAM_CHUNK - 1) // STREAM_CHUNK), timeout=60)
+            got = 0
+            with open(path, "wb") as f:
+                while got < size:
+                    chunk = tg(_stream_next(agen), timeout=90)
+                    if chunk is None:
+                        break
+                    chunk = chunk[:size - got]
+                    f.write(chunk)
+                    got += len(chunk)
+            if got != size:
+                raise IOError(f"short download ({got} of {size} bytes)")
+            return
+        except Exception as ex:
+            last = ex
+            time.sleep(min(10, 2 * (attempt + 1)))
+        finally:
+            if agen is not None:
+                try: tg(_stream_close(agen), timeout=10)
+                except Exception: pass
+    raise IOError(f"Telegram download failed: {_exs(last)}")
+
+def _db_trash(token, ids):
+    token_manager.add_trash(token, ids)
+
+_db_engine = tgdb.Engine(os.environ.get("DB_DIR") or os.path.join(token_manager.DATA_DIR, "tgdb"),
+                         _db_upload, _db_download, _db_trash, lambda: _tg_ready.is_set(), token_manager,
+                         part_bytes=PART_BYTES)
+tgdb.register(app, _db_engine, _bad_token, os.path.join(os.path.dirname(os.path.abspath(__file__)), "files"))
 
 def run_token_sync_loop():
     """Uploads pending token-backup parts to Telegram: shortly after each upload (debounced) and at least
@@ -5867,7 +5935,8 @@ def start_background():
     except Exception as e:
         print(f"[token_manager] init failed: {e}", flush=True)
     threads = [(run_telegram, "tg_client"), (run_indexer, "indexer"),
-               (run_poller, "poller"), (run_snapshotter, "snapshotter"), (run_token_sync_loop, "token_sync")]
+               (run_poller, "poller"), (run_snapshotter, "snapshotter"), (run_token_sync_loop, "token_sync"),
+               (_db_engine.run_loop, "tgdb")]
     if TERMINAL_ENABLED:
         threads.append((run_term_reaper, "term_reaper"))
     for fn, name in threads:

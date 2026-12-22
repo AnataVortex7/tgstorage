@@ -12,3 +12,5 @@
 
 Bot la backup group madhe admin kara (Post messages + Manage topics). Topic nasel tar app te banavto.
 Routes (Authorization: Bearer <BACKUP_TOKEN>): POST /hapi/backup/<name>, GET /hapi/backup/<name>, GET /hapi/backups
+
+Backup token वरचा MongoDB सारखा database API (`/hapi/db/...`): [DATABASE.md](DATABASE.md) पहा.

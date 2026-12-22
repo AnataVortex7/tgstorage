@@ -219,7 +219,7 @@ def system_report(snapshot=None):
         pass
     try:
         used, n = token_manager.cache_usage()
-        lines.append(f"cache     : {used >> 20} MB in {n} files (cap TOKEN_DISK_GB={os.environ.get('TOKEN_DISK_GB', '13')} GB, LRU eviction)")
+        lines.append(f"cache     : {used >> 20} MB in {n} files (cap TOKEN_DISK_GB={os.environ.get('TOKEN_DISK_GB', '70% of disk')}, LRU eviction)")
     except OSError:
         pass
     lines.append(f"token db  : {token_manager.storage_mode()}")
