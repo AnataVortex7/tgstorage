@@ -763,7 +763,7 @@ class HubStore:
                             ),
                         )
 
-    def list_tasks(self, agent_id: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+    def list_tasks(self, agent_id: Optional[str] = None, limit: int = 60) -> List[Dict[str, Any]]:
         with self._lock, self._conn() as conn:
             if agent_id:
                 rows = conn.execute(
@@ -1242,26 +1242,50 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <!-- TAB: FILES -->
       <div id="tab-files" class="panel" style="display:none">
-        <div class="row" style="margin-bottom:8px">
-          <input id="dirPath" value="." style="margin:0" placeholder="Directory path (e.g. . or /tmp)">
-          <button onclick="browseDir()">List</button>
+        <div class="row-l" style="margin-bottom:8px;flex-wrap:wrap">
+          <span class="muted" style="font-size:11px">Quick Jump:</span>
+          <button type="button" onclick="jumpDir('.')">Project</button>
+          <button type="button" onclick="jumpDir('/')">/</button>
+          <button type="button" onclick="jumpDir('/app')">/app</button>
+          <button type="button" onclick="jumpDir('/root')">/root</button>
+          <button type="button" onclick="jumpDir('/tmp')">/tmp</button>
+          <button type="button" onclick="jumpDir('/etc')">/etc</button>
+          <button type="button" onclick="jumpDir('/data')">/data</button>
+          <button type="button" onclick="jumpDir('/home')">/home</button>
         </div>
-        <div id="fileList" style="max-height:170px;overflow-y:auto;border:1px solid #1f2937;border-radius:8px;margin-bottom:10px"></div>
-        <div class="row" style="margin-bottom:8px">
-          <input id="filePath" style="margin:0" placeholder="File path to read / edit / create">
-          <button onclick="readFile()">Read</button>
-          <button class="dan" onclick="deleteFile()">Delete</button>
+        <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
+          <div class="row-l">
+            <button type="button" onclick="goBackDir()" title="Go back">← Back</button>
+            <button type="button" onclick="goUpDir()" title="Parent folder">⬆ Up (..)</button>
+          </div>
+          <input id="dirPath" value="." style="flex:1;min-width:160px;margin:0" placeholder="Directory path (e.g. . or /root/.picoclaw)" onkeydown="if(event.key==='Enter')browseDir()">
+          <div class="row-l">
+            <button type="button" class="pri" onclick="browseDir()">Refresh</button>
+            <button type="button" onclick="browseDirRecursive()" title="Find all files recursively (including configs)">All Files</button>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:6px;flex-wrap:wrap">
+          <input id="fileFilter" style="max-width:260px;margin:0" placeholder="Filter files (e.g. config, .env, .json)..." oninput="renderFileList()">
+          <span id="fileListMeta" class="muted" style="font-size:11px">All hidden dotfiles included</span>
+        </div>
+        <div id="fileList" style="max-height:280px;overflow-y:auto;border:1px solid #1f2937;border-radius:8px;margin-bottom:10px;background:#0b0f17"></div>
+        <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
+          <input id="filePath" style="flex:1;min-width:180px;margin:0" placeholder="File path to read / edit / create" onkeydown="if(event.key==='Enter')readFile()">
+          <div class="row-l">
+            <button type="button" onclick="readFile()">Read</button>
+            <button type="button" class="dan" onclick="deleteFile()">Delete</button>
+          </div>
         </div>
         <div class="row" style="margin-bottom:6px">
-          <span class="muted">File Content</span>
+          <span class="muted" id="fileEditMeta">File Content</span>
           <div class="row-l">
             <button type="button" onclick="boxSelect('fileContent')">Select All</button>
             <button type="button" onclick="boxCopy('fileContent',this)">Copy</button>
             <button type="button" class="dan" onclick="boxClear('fileContent')">Clear</button>
           </div>
         </div>
-        <textarea id="fileContent" placeholder="File content..."></textarea>
-        <div class="row">
+        <textarea id="fileContent" style="min-height:220px" placeholder="Select a file above or enter a path to read / create / edit live..."></textarea>
+        <div class="row" style="flex-wrap:wrap">
           <label class="muted"><input type="checkbox" id="saveSync" style="width:auto;margin:0 6px 0 0">Save to Auto-Sync (auto-restore on cloud restart)</label>
           <button class="ok" onclick="writeFile()">Save File Live</button>
         </div>
@@ -1370,7 +1394,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 const CSRF = __CSRF_JSON__;
 let agents = [], selectedId = null, currentView = 'home';
 let _lastEnvData = null, _lastLogsTaskId = null, _lastEnvTaskId = null, lastReadTaskId = null;
-let _lastFiles = [], _upBinaryB64 = null;
+let _lastFiles = [], _upBinaryB64 = null, _lastListTaskId = null, _dirHistory = [], _currentAbsDir = '';
 
 async function api(url, opts={}) {
   opts.headers = Object.assign({'Content-Type':'application/json','X-CSRF-Token':CSRF}, opts.headers||{});
@@ -1596,7 +1620,7 @@ function renderAgentsSidebar() {
 
 function selectAgent(id) {
   selectedId = id;
-  _lastLogsTaskId = null; _lastEnvTaskId = null; _lastEnvData = null;
+  _lastLogsTaskId = null; _lastEnvTaskId = null; _lastEnvData = null; _lastListTaskId = null; lastReadTaskId = null; _dirHistory = []; _currentAbsDir = ''; _lastFiles = [];
   const a = agents.find(x=>x.agent_id===id);
   document.getElementById('noSel').style.display = 'none';
   document.getElementById('ctrl').style.display = 'block';
@@ -1643,11 +1667,109 @@ function runCmdOrScript() {
   sendTask(payload);
 }
 
-function openFileIdx(i){const f=_lastFiles[i];if(!f)return;if(f.is_dir){document.getElementById('dirPath').value=f.path;browseDir();}else{document.getElementById('filePath').value=f.path;readFile();}}
-function browseDir(){ sendTask({action:'list_files', path:document.getElementById('dirPath').value.trim()||'.'}); }
-function readFile(){ const p=document.getElementById('filePath').value.trim(); if(p) sendTask({action:'read_file', path:p}); }
-function writeFile(){ const p=document.getElementById('filePath').value.trim(); if(p) sendTask({action:'write_file', path:p, content:document.getElementById('fileContent').value}, document.getElementById('saveSync').checked); }
-function deleteFile(){ const p=document.getElementById('filePath').value.trim(); if(p && confirm('Delete '+p+'?')) sendTask({action:'delete_file', path:p}); }
+function _parentDir(p) {
+  let clean = (p || '').trim();
+  if (!clean || clean === '.') {
+    const a = agents.find(x => x.agent_id === selectedId);
+    clean = _currentAbsDir || (a && a.cwd) || '/';
+  }
+  clean = clean.replace(/\/+$/, '');
+  if (!clean || clean === '') return '/';
+  if (clean.startsWith('/')) {
+    const idx = clean.lastIndexOf('/');
+    return idx <= 0 ? '/' : clean.slice(0, idx);
+  }
+  const idx = clean.lastIndexOf('/');
+  return idx < 0 ? '.' : clean.slice(0, idx) || '.';
+}
+function _fmtBytes(b) {
+  if (!b) return '0 B';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(1) + ' MB';
+}
+function renderFileList() {
+  const box = document.getElementById('fileList');
+  const q = (document.getElementById('fileFilter').value || '').trim().toLowerCase();
+  const cur = _currentAbsDir || document.getElementById('dirPath').value.trim() || '.';
+  const showUp = cur !== '/';
+  const upHtml = showUp
+    ? `<div class="file-item" style="background:#0f1623;font-weight:700;color:#60a5fa" onclick="goUpDir()"><span>⬆ [DIR] .. (Parent Folder)</span><span class="muted">${esc(_parentDir(cur))}</span></div>`
+    : '';
+  const filtered = _lastFiles
+    .map((f, i) => ({f, i}))
+    .filter(({f}) => !q || String(f.name || f.path || '').toLowerCase().includes(q));
+  const metaEl = document.getElementById('fileListMeta');
+  if (metaEl) metaEl.textContent = `${filtered.length} / ${_lastFiles.length} items${_currentAbsDir ? ' • ' + _currentAbsDir : ''}`;
+  const rowsHtml = filtered.map(({f, i}) => {
+    const icon = f.is_dir ? '📁 ' : (f.is_symlink ? '🔗 ' : (f.is_hidden ? '🔒 ' : '📄 '));
+    const displayName = f.is_dir ? f.name + '/' : f.name;
+    const right = f.is_dir ? 'DIR' : `${_fmtBytes(f.size)}${f.mtime ? ' • ' + relTime(f.mtime) : ''}`;
+    return `<div class="file-item" onclick="openFileIdx(${i})"><span>${icon}${esc(displayName)}</span><span class="muted">${esc(right)}</span></div>`;
+  }).join('');
+  box.innerHTML = upHtml + (rowsHtml || '<div class="muted" style="padding:10px">Empty folder (or no matching filter)</div>');
+}
+function openFileIdx(i) {
+  const f = _lastFiles[i];
+  if (!f) return;
+  const target = f.full_path || f.path;
+  if (f.is_dir) {
+    jumpDir(target);
+  } else {
+    document.getElementById('filePath').value = f.path || target;
+    readFile();
+  }
+}
+function jumpDir(path) {
+  const cur = _currentAbsDir || document.getElementById('dirPath').value.trim() || '.';
+  if (cur && cur !== path) _dirHistory.push(cur);
+  if (_dirHistory.length > 30) _dirHistory.shift();
+  document.getElementById('dirPath').value = path;
+  browseDir(path);
+}
+function goBackDir() {
+  if (_dirHistory.length) {
+    const prev = _dirHistory.pop();
+    document.getElementById('dirPath').value = prev;
+    browseDir(prev);
+  } else {
+    goUpDir();
+  }
+}
+function goUpDir() {
+  const cur = _currentAbsDir || document.getElementById('dirPath').value.trim() || '.';
+  const parent = _parentDir(cur);
+  jumpDir(parent);
+}
+function browseDir(overridePath) {
+  const p = (overridePath !== undefined ? overridePath : document.getElementById('dirPath').value.trim()) || '.';
+  document.getElementById('dirPath').value = p;
+  document.getElementById('fileListMeta').textContent = 'Loading ' + p + '...';
+  sendTask({action:'list_files', path:p});
+}
+function browseDirRecursive() {
+  const p = document.getElementById('dirPath').value.trim() || '.';
+  document.getElementById('fileListMeta').textContent = 'Scanning all files under ' + p + '...';
+  sendTask({action:'list_files', path:p, recursive:true, depth:4, limit:500});
+}
+function readFile() {
+  const p = document.getElementById('filePath').value.trim();
+  if (!p) return;
+  document.getElementById('fileEditMeta').textContent = 'Reading ' + p + '...';
+  sendTask({action:'read_file', path:p});
+}
+async function writeFile() {
+  const p = document.getElementById('filePath').value.trim();
+  if (!p) return;
+  await sendTask({action:'write_file', path:p, content:document.getElementById('fileContent').value}, document.getElementById('saveSync').checked);
+  setTimeout(() => browseDir(), 900);
+}
+async function deleteFile() {
+  const p = document.getElementById('filePath').value.trim();
+  if (!p || !confirm('Delete ' + p + '?')) return;
+  await sendTask({action:'delete_file', path:p});
+  setTimeout(() => browseDir(), 900);
+}
 function startBg(){ sendTask({action:'exec_bg', name:document.getElementById('bgName').value.trim()||'worker', cmd:document.getElementById('bgCmd').value.trim()}); }
 function stopBg(){ sendTask({action:'stop_bg', name:document.getElementById('bgName').value.trim()}); }
 
@@ -1670,6 +1792,7 @@ function showTab(name, btn) {
   });
   document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
   if (btn) btn.classList.add('active');
+  if (name === 'files' && selectedId) browseDir();
 }
 
 function _detectRuntime(path) {
@@ -1826,19 +1949,26 @@ async function refreshTasks() {
   if (!res) return;
   const tasks = res.tasks || [];
 
-  const latestList = tasks.find(t=>t.action==='list_files' && t.status==='done' && Array.isArray(t.data));
-  if (latestList) {
+  const latestList = tasks.find(t=>t.action==='list_files' && t.status==='done' && t.ok && Array.isArray(t.data));
+  if (latestList && latestList.id !== _lastListTaskId) {
+    _lastListTaskId = latestList.id;
     _lastFiles = latestList.data;
-    document.getElementById('fileList').innerHTML = _lastFiles.map((f,i)=>`
-      <div class="file-item" onclick="openFileIdx(${i})">
-        <span>${f.is_dir?'[DIR] ':'      '}${esc(f.name)}</span><span class="muted">${f.is_dir?'':f.size+' B'}</span>
-      </div>`).join('');
+    if (latestList.stdout && latestList.stdout.startsWith('DIR:')) {
+      _currentAbsDir = latestList.stdout.slice(4).trim();
+      document.getElementById('dirPath').value = _currentAbsDir;
+    } else if (latestList.payload && latestList.payload.path) {
+      document.getElementById('dirPath').value = latestList.payload.path;
+    }
+    renderFileList();
   }
-  const latestRead = tasks.find(t=>t.action==='read_file' && t.status==='done' && t.data && t.data.content!==undefined);
+  const latestRead = tasks.find(t=>t.action==='read_file' && t.status==='done' && t.ok && t.data && t.data.content!==undefined);
   if (latestRead && latestRead.id !== lastReadTaskId) {
     lastReadTaskId = latestRead.id;
-    document.getElementById('filePath').value = latestRead.data.path || '';
+    document.getElementById('filePath').value = latestRead.data.path || latestRead.data.full_path || '';
     document.getElementById('fileContent').value = latestRead.data.content || '';
+    const sz = latestRead.data.size !== undefined ? _fmtBytes(latestRead.data.size) : '';
+    const trunc = latestRead.data.truncated ? ' • TRUNCATED (512 KB cap)' : '';
+    document.getElementById('fileEditMeta').textContent = `File Content${sz ? ' (' + sz + ')' : ''}${trunc}`;
   }
   const latestLogs = tasks.find(t=>t.action==='tail_logs' && t.status==='done' && t.data);
   if (latestLogs && latestLogs.id !== _lastLogsTaskId) {
