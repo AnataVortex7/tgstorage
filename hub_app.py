@@ -863,19 +863,17 @@ def _send_token_guide(chat, tok_info, new=False):
         f"<pre>curl -fsSL {u}/hapi/db/client -o tgmongo.py\nfrom tgmongo import TGDB\ndb = TGDB(token=\"...\")\ndb.users.insert_one({{\"name\": \"A\"}})</pre>"]))
 
     tg("sendMessage", chat_id=chat, parse_mode="HTML", disable_web_page_preview=True, text="\n".join([
-        "⚙️ <b>दुसऱ्या project मध्ये setup</b>", "",
-        "<b>1️⃣ File project folder मध्ये ठेवा</b>",
+        "⚙️ <b>दुसऱ्या project मध्ये setup</b> (queries बदलायच्या नाहीत)", "",
+        "<b>1️⃣ File project मध्ये ठेवा</b> (pymongo लागतो)",
         f"<pre>curl -fsSL {u}/hapi/db/client -o tgmongo.py\npip install pymongo</pre>",
-        "<b>2️⃣ Env मध्ये URL टाका</b> (नाव कोणतंही चालेल: MONGO_URL, MONGO_URI, TGDB_URI…)",
-        f"<pre>MONGO_URL=tgdb+{esc(web_url.replace('://', '://' + t + '@', 1))}</pre>",
-        "<b>3️⃣ Code मध्ये फक्त import बदला</b>",
-        "<pre>import os\nfrom tgmongo import MongoClient   # आधी: from pymongo import MongoClient\n\n"
-        "client = MongoClient(os.environ[\"MONGO_URL\"])\ndb = client[\"mydb\"]   # backup घेतलेल्या DB चं नाव</pre>",
-        "किंवा imports न बदलता, app च्या अगदी सुरुवातीला:",
+        "<b>2️⃣ आधीच्याच Mongo env ची value बदला</b>",
+        f"<pre>MONGO_URI=tgdb+{esc(web_url.replace('://', '://' + t + '@', 1))}</pre>",
+        "<b>3️⃣ Python app</b>: सगळ्यात वर",
         "<pre>import tgmongo\ntgmongo.install()</pre>",
-        "ℹ️ URL च्या शेवटी /dbname लावू नका. DB चं नाव <code>client[\"mydb\"]</code> मध्ये द्या, किंवा env <code>TGDB_DB=mydb</code>.",
-        "🔍 Project तपासा: <code>python tgmongo.py .</code>",
-        "⚠️ या URL मध्ये token आहे — GitHub वर टाकू नका."]))
+        "<b>3️⃣ Node.js / इतर app</b>: code नाही, फक्त start command",
+        "<pre>python3 tgmongo.py run node server.js</pre>",
+        "DB अनेक असतील तर env <code>TGDB_DB=mydb</code>. ⚠️ Transactions आणि change streams चालत नाहीत.",
+        "⚠️ URL मध्ये token आहे — GitHub वर टाकू नका."]))
 
 
 def token_cmd(chat, text):

@@ -1,4 +1,8 @@
-"""
+"""All-rounder, no code changes: put tgdb+https://TOKEN@server in your MongoDB env variable, then either
+    import tgmongo; tgmongo.install()          # first lines of a Python app
+    python tgmongo.py run node server.js       # any other program (needs python3 + pymongo)
+
+
 tgmongo - use your Telegram backup token like a MongoDB database (pymongo-style). Needs: pip install pymongo
 
     from tgmongo import TGDB
@@ -22,19 +26,37 @@ Drop-in for existing pymongo code (only the import and the URI change):
     users = client["shop"]["users"]                    # same code as before
     for u in users.find({"city": "Pune"}).sort("age", -1).limit(20): ...
 """
+import sys
+import types
+
+# `tgmongo.py run ...` only translates: skipping the pymongo and asyncio packages saves about 10 MB of RAM.
+if __name__ == "__main__" and sys.argv[1:2] == ["run"]:
+    sys.modules["pymongo"] = None                        # the built-in fallback exceptions are used instead
+    sys.modules["asyncio"] = types.ModuleType("asyncio")
+    try:                                                 # fewer glibc memory arenas with many threads
+        import ctypes
+        ctypes.CDLL(None).mallopt(-8, 2)
+    except Exception:
+        pass
+
 import asyncio
 import contextlib
 import datetime
 import http.client
 import io
 import itertools
+import socketserver
+import struct
+import sys
 import os
 import threading
 import time
 import urllib.parse
 import warnings
 
+import bson
 from bson import ObjectId, json_util
+from bson.codec_options import CodecOptions
 
 try:
     from pymongo.errors import BulkWriteError, DuplicateKeyError
@@ -1150,74 +1172,349 @@ AsyncIOMotorClient = AsyncMongoClient
 AsyncIOMotorGridFSBucket = AsyncGridFSBucket
 
 
-# ── one-line switch: `import tgmongo; tgmongo.install()` - the value of MONGO_URI then decides ──
+# ── all-rounder: a small MongoDB server inside this process, so pymongo / motor / mongoengine / mongoose work unchanged ──
 _ENV = ("MONGO_URI", "MONGODB_URI", "TGDB_URI", "TGBAK_TOKEN")
+BATCH_BYTES = 8 << 20
+_cursors, _ids, _lock = {}, itertools.count(1000), threading.Lock()
+_ctx = threading.local()
+_local = {}                          # tgdb+ address -> mongodb://127.0.0.1 address
+OPTS = CodecOptions(tz_aware=False)
 
 
-def _is_ours(uri):
-    return str(uri or "").startswith(("bk_tok_", "tgdb+"))
+def _px_api(op, coll=None, **body):
+    if coll is not None:
+        body["collection"] = coll
+    return _ctx.api.call(op, **body)
 
 
-def _chooser(ours, original):
-    """mongodb:// address -> the real library, unchanged. Backup token -> tgmongo."""
-    class Chooser:
-        def __new__(cls, *a, **kw):
-            host = a[0] if a else kw.get("host")
-            if isinstance(host, (list, tuple)) and len(host) == 1:
-                host = host[0]
-            if _is_ours(host):
-                kw.pop("host", None)
-                return ours(host, **{k: v for k, v in kw.items() if k == "default_db"})
-            return original(*a, **kw)
+def _px_find(ns, flt, projection=None, sort=None, skip=0, limit=0):
+    out, left, after = [], limit, 0
+    while True:
+        size = min(1000, left or 1000)
+        r = _px_api("find", ns, filter=flt, projection=projection, sort=sort, skip=skip, limit=size, after=after)
+        docs = r["documents"]
+        out += docs
+        if left:
+            left -= len(docs)
+            if left <= 0:
+                return out
+        if not docs or (len(docs) < size and not r.get("truncated")):
+            return out
+        if sort or "next" not in r:
+            skip += len(docs)
+        else:
+            skip, after = 0, r["next"]
 
-        def __class_getitem__(cls, _):
-            return cls
-    return Chooser
+
+def _px_cursor(ns, docs, batch_size, first=True, cid=0):
+    """One reply batch; the rest is kept for getMore."""
+    n, size = 0, 0
+    while n < len(docs) and (batch_size is None or n < batch_size):
+        size += len(bson.encode(docs[n], codec_options=OPTS))
+        n += 1
+        if size > BATCH_BYTES:
+            break
+    head, rest = docs[:n], docs[n:]
+    with _lock:
+        _cursors.pop(cid, None)
+        if rest:
+            cid = cid or next(_ids)
+            _cursors[cid] = (ns, rest)
+            while len(_cursors) > 200:                       # forgotten cursors
+                _cursors.pop(next(iter(_cursors)))
+        else:
+            cid = 0
+    return {"cursor": {"id": bson.Int64(cid), "ns": ns, "firstBatch" if first else "nextBatch": head}, "ok": 1.0}
 
 
-def _grid(ours, original):
-    class Chooser:
-        def __new__(cls, database, *a, **kw):
-            db = getattr(database, "_sync", database)
-            return (ours if isinstance(db, MongoDatabase) else original)(database, *a, **kw)
-    return Chooser
+def _px_project(doc, fields):
+    if not fields or doc is None:
+        return doc
+    include = any(v for k, v in fields.items() if k != "_id")
+    if include:
+        return {k: v for k, v in doc.items() if (k == "_id" and fields.get("_id", 1)) or fields.get(k)}
+    return {k: v for k, v in doc.items() if fields.get(k, 1)}
+
+
+def _px_bulk(ns, ops, ordered):
+    total = {"inserted": 0, "matched": 0, "modified": 0, "deleted": 0, "upserted": [], "errors": []}
+    for start in range(0, len(ops), 500):
+        r = _px_api("bulk", ns, ops=ops[start:start + 500], ordered=ordered)
+        for k in ("inserted", "matched", "modified", "deleted"):
+            total[k] += r[k]
+        total["upserted"] += [dict(u, index=u["index"] + start) for u in r["upserted"]]
+        total["errors"] += [dict(e, index=e["index"] + start) for e in r["errors"]]
+        if ordered and r["errors"]:
+            break
+    return total
+
+
+def _px_wrote(n, r, **extra):
+    out = {"n": n, "ok": 1.0, **extra}
+    if r["errors"]:
+        out["writeErrors"] = r["errors"]
+    return out
+
+
+def _px_fam(ns, c):
+    flt, fields = c.get("query") or {}, c.get("fields")
+    if c.get("sort"):
+        first = _px_find(ns, flt, {"_id": 1}, list(c["sort"].items()), limit=1)
+        if first:
+            flt = {"$and": [flt, {"_id": first[0]["_id"]}]}
+    if c.get("remove"):
+        r = _px_api("delete", ns, filter=flt, multi=False, **{"return": True})
+        return {"value": _px_project(r.get("value"), fields), "lastErrorObject": {"n": r["deleted"]}, "ok": 1.0}
+    want = "after" if c.get("new") else "before"
+    r = _px_api("update", ns, filter=flt, update=c["update"], multi=False, upsert=bool(c.get("upsert")),
+            array_filters=c.get("arrayFilters"), **{"return": want})
+    up = r.get("upserted_id")
+    last = {"n": r["matched"] + (up is not None), "updatedExisting": bool(r["matched"])}
+    if up is not None:
+        last["upserted"] = up
+    return {"value": _px_project(r.get("value"), fields), "lastErrorObject": last, "ok": 1.0}
+
+
+_HELLO = {"isWritablePrimary": True, "ismaster": True, "helloOk": True, "maxBsonObjectSize": 16 << 20,
+         "maxMessageSizeBytes": 48000000, "maxWriteBatchSize": 100000, "minWireVersion": 0, "maxWireVersion": 17,
+         "logicalSessionTimeoutMinutes": 30, "readOnly": False, "ok": 1.0}
+
+
+def _px_command(c):
+    name = next(iter(c))
+    low, db = name.lower(), c.get("$db", "admin")
+    ns = f"{db}.{c[name]}"
+    if low in ("hello", "ismaster"):
+        return dict(_HELLO)
+    if low in ("ping", "endsessions", "killsessions", "create", "collmod"):
+        return {"ok": 1.0}
+    if low == "buildinfo":
+        return {"version": "7.0.0", "versionArray": [7, 0, 0, 0], "ok": 1.0}
+    if low == "find":
+        limit = abs(c.get("limit") or 0)
+        docs = _px_find(ns, c.get("filter") or {}, c.get("projection"),
+                        list(c["sort"].items()) if c.get("sort") else None, c.get("skip") or 0, limit)
+        single = c.get("singleBatch")
+        return _px_cursor(ns, docs, None if single else c.get("batchSize", 101))
+    if low == "getmore":
+        cid = int(c[name])
+        with _lock:
+            ns, rest = _cursors.get(cid, (f"{db}.{c.get('collection')}", []))
+        return _px_cursor(ns, rest, c.get("batchSize"), first=False, cid=cid)
+    if low == "killcursors":
+        for cid in c.get("cursors", []):
+            _cursors.pop(int(cid), None)
+        return {"ok": 1.0}
+    if low == "aggregate":
+        if any("$changeStream" in s for s in c["pipeline"]):
+            raise TGDBError("change streams are not supported")
+        docs = _px_api("aggregate", ns, pipeline=c["pipeline"], prefix=db + ".")["documents"]
+        return _px_cursor(ns, docs, (c.get("cursor") or {}).get("batchSize", 101))
+    if low == "count":
+        n = _px_api("count", ns, filter=c.get("query") or {})["count"]
+        n = max(n - (c.get("skip") or 0), 0)
+        return {"n": min(n, c["limit"]) if c.get("limit") else n, "ok": 1.0}
+    if low == "distinct":
+        key = c["key"]
+        docs = _px_api("aggregate", ns, pipeline=[{"$match": c.get("query") or {}}, {"$unwind": "$" + key},
+                                              {"$group": {"_id": "$" + key}}], prefix=db + ".")["documents"]
+        return {"values": [d["_id"] for d in docs], "ok": 1.0}
+    if low == "insert":
+        docs = [d if "_id" in d else {"_id": bson.ObjectId(), **d} for d in c["documents"]]
+        r = _px_bulk(ns, [{"op": "insert", "document": d} for d in docs], c.get("ordered", True))
+        return _px_wrote(r["inserted"], r)
+    if low == "update":
+        ops = [{"op": "update", "filter": u.get("q") or {}, "update": u["u"], "multi": bool(u.get("multi")),
+                "upsert": bool(u.get("upsert")), "array_filters": u.get("arrayFilters")} for u in c["updates"]]
+        r = _px_bulk(ns, ops, c.get("ordered", True))
+        extra = {"upserted": r["upserted"]} if r["upserted"] else {}
+        return _px_wrote(r["matched"] + len(r["upserted"]), r, nModified=r["modified"], **extra)
+    if low == "delete":
+        ops = [{"op": "delete", "filter": d.get("q") or {}, "multi": d.get("limit", 0) == 0} for d in c["deletes"]]
+        r = _px_bulk(ns, ops, c.get("ordered", True))
+        return _px_wrote(r["deleted"], r)
+    if low == "findandmodify":
+        return _px_fam(ns, c)
+    if low == "createindexes":
+        for i in c["indexes"]:
+            body = {k: i[k] for k in ("name", "unique", "sparse", "expireAfterSeconds",
+                                      "partialFilterExpression", "weights") if k in i}
+            _px_api("create_index", ns, keys=[[k, int(v) if isinstance(v, float) else v] for k, v in i["key"].items()],
+                **body)
+        return {"ok": 1.0}
+    if low == "listindexes":
+        found = [{"v": 2, "key": {"_id": 1}, "name": "_id_"}]
+        for d in _px_api("list_indexes", ns)["indexes"]:
+            entry = {"v": 2, "key": dict(d["keys"]), "name": d["name"]}
+            for ours, theirs in (("unique", "unique"), ("sparse", "sparse"), ("ttl", "expireAfterSeconds"),
+                                 ("partial", "partialFilterExpression")):
+                if d.get(ours) not in (None, False):
+                    entry[theirs] = d[ours]
+            found.append(entry)
+        return _px_cursor(ns, found, None)
+    if low == "dropindexes":
+        _px_api("drop_index", ns, name=c.get("index", "*"))
+        return {"ok": 1.0}
+    if low in ("listcollections", "listdatabases", "dropdatabase"):
+        names = _px_api("collections")["collections"]
+        if low == "listdatabases":
+            return {"databases": [{"name": n} for n in sorted({x.split(".")[0] for x in names if "." in x})], "ok": 1.0}
+        mine = [n[len(db) + 1:] for n in names if n.startswith(db + ".")]
+        if low == "dropdatabase":
+            for n in mine:
+                _px_api("drop", f"{db}.{n}")
+            return {"ok": 1.0}
+        want = (c.get("filter") or {}).get("name")
+        return _px_cursor(f"{db}.$cmd.listCollections",
+                      [{"name": n, "type": "collection", "options": {}, "info": {"readOnly": False}}
+                       for n in mine if not isinstance(want, str) or n == want], None)
+    if low == "drop":
+        _px_api("drop", ns)
+        return {"ok": 1.0}
+    raise TGDBError(f"command not supported: {name}")
+
+
+def _px_run(c):
+    try:
+        return _px_command(c)
+    except Exception as e:
+        dup = isinstance(e, TGDBDuplicate)
+        msg = str(e)
+        code = 11000 if dup else 85 if "different options" in msg else 2
+        print(f"[tgmongo] {next(iter(c))} failed: {msg[:200]}", file=sys.stderr, flush=True)
+        return {"ok": 0.0, "errmsg": msg, "code": code}
+
+
+def _px_parse(body):
+    """OP_MSG: flags, then sections (0 = command document, 1 = named document list)."""
+    flags = struct.unpack_from("<I", body)[0]
+    end, pos, cmd, seqs = len(body) - (4 if flags & 1 else 0), 4, {}, {}
+    while pos < end:
+        kind = body[pos]
+        pos += 1
+        size = struct.unpack_from("<i", body, pos)[0]
+        if kind == 0:
+            cmd = bson.decode(body[pos:pos + size], codec_options=OPTS)
+        else:
+            stop = body.index(b"\0", pos + 4)
+            seqs[body[pos + 4:stop].decode()] = bson.decode_all(body[stop + 1:pos + size], codec_options=OPTS)
+        pos += size
+    cmd.update(seqs)
+    return flags, cmd
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        _ctx.api = self.server.api
+        while True:
+            head = self.rfile.read(16)
+            if len(head) < 16:
+                return
+            length, rid, _, opcode = struct.unpack("<iiii", head)
+            body = self.rfile.read(length - 16)
+            if opcode == 2013:
+                flags, cmd = _px_parse(body)
+                reply = _px_run(cmd)
+                if flags & 2:                                  # moreToCome: no reply wanted
+                    continue
+                out, code = struct.pack("<I", 0) + b"\0" + bson.encode(reply, codec_options=OPTS), 2013
+            elif opcode == 2004:                               # legacy handshake
+                out = struct.pack("<iqii", 8, 0, 0, 1) + bson.encode(_HELLO)
+                code = 1
+            else:
+                return
+            self.wfile.write(struct.pack("<iiii", 16 + len(out), next(_ids), rid, code) + out)
+
+
+class _Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _database_name(api_, uri):
+    wanted = urllib.parse.parse_qs(urllib.parse.urlsplit(uri).query).get("db")
+    if wanted or os.environ.get("TGDB_DB"):
+        return wanted[0] if wanted else os.environ["TGDB_DB"]
+    names = sorted({n.split(".")[0] for n in api_.call("collections")["collections"] if "." in n})
+    if "test" in names or not names:
+        return "test"
+    if len(names) == 1:
+        return names[0]
+    raise TGDBError(f"several databases found {names}: add ?db=NAME to the URL or set env TGDB_DB")
+
+
+def serve(uri):
+    """tgdb+https://TOKEN@host -> mongodb://127.0.0.1:PORT/db (a server thread in this process)."""
+    with _lock:
+        if uri not in _local:
+            api_ = MongoClient(uri)._db
+            name = _database_name(api_, uri)
+            server = _Server(("127.0.0.1", 0), _Handler)
+            server.api = api_
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            _local[uri] = f"mongodb://127.0.0.1:{server.server_address[1]}/{name}?directConnection=true&maxPoolSize={int(os.environ.get('TGDB_POOL') or 10)}"
+        return _local[uri]
+
+
+def _rewrite_env():
+    for key, value in list(os.environ.items()):
+        if value.startswith("tgdb+"):
+            os.environ[key] = serve(value)
+
+
+def _patch(cls):
+    """Also accept a tgdb+ address written in code or a config file."""
+    original = cls.__init__
+
+    def __init__(self, host=None, *a, **kw):
+        one = host[0] if isinstance(host, (list, tuple)) and len(host) == 1 else host
+        if str(one or "").startswith("tgdb+"):
+            host = serve(one)
+        original(self, host, *a, **kw)
+    cls.__init__ = __init__
 
 
 _installed = False
 
 
 def install():
-    """Call once, before the project imports MongoClient."""
+    """Call once, at the very top of the program (before the MongoDB URL is read)."""
     global _installed
     if _installed:
         return
     _installed = True
-    try:                                   # motor copies the real classes when imported: load it before patching
-        import motor.motor_asyncio         # noqa: F401
-    except ImportError:
-        pass
-    for module, name, ours, make in (
-            ("pymongo", "MongoClient", MongoClient, _chooser),
-            ("pymongo.mongo_client", "MongoClient", MongoClient, _chooser),     # from pymongo.mongo_client import ...
-            ("pymongo", "AsyncMongoClient", AsyncMongoClient, _chooser),
-            ("motor.motor_asyncio", "AsyncIOMotorClient", AsyncMongoClient, _chooser),
-            ("motor.motor_asyncio", "AsyncIOMotorGridFSBucket", AsyncGridFSBucket, _grid),
-            ("gridfs", "GridFS", GridFS, _grid),
-            ("gridfs", "GridFSBucket", GridFSBucket, _grid)):
+    _rewrite_env()
+    for module, name in (("pymongo.synchronous.mongo_client", "MongoClient"),
+                         ("pymongo.asynchronous.mongo_client", "AsyncMongoClient")):
         try:
-            mod = __import__(module, fromlist=[name])
-            setattr(mod, name, make(ours, getattr(mod, name)))
+            _patch(getattr(__import__(module, fromlist=[name]), name))
         except (ImportError, AttributeError):
             pass
+    try:                                              # older pymongo
+        from pymongo import mongo_client
+        if not hasattr(__import__("pymongo"), "synchronous"):
+            _patch(mongo_client.MongoClient)
+    except (ImportError, AttributeError):
+        pass
+
+
+def run(command):
+    """python tgmongo.py run <any program> : for Node.js, Go, Java, shell scripts ... nothing to change in them."""
+    import signal
+    import subprocess
+    _rewrite_env()
+    child = subprocess.Popen(command)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda n, _f: child.send_signal(n))
+    return child.wait()
 
 
 def check(folder="."):
     """python tgmongo.py [project folder] - list the lines to look at before switching."""
     import re
     rules = [
-        (r"mongoengine", "does NOT work with tgmongo: keep real MongoDB for this project"),
-        (r"flask_pymongo|beanie|odmantic|umongo", "library on top of MongoDB: not tested with tgmongo"),
-        (r"pymongo\.(synchronous|asynchronous)\.mongo_client", "install() does not catch this import: use 'from pymongo import ...'"),
+        (r"mongoengine|flask_pymongo|beanie|odmantic|umongo", "library on top of MongoDB: not tested with tgmongo"),
+        (r"start_session\(|startSession\(|withTransaction", "transactions do not work through install()/run"),
         (r"get_default_database\(|get_database\(\s*\)", "no database name: set env TGDB_DB"),
         (r"\.watch\(|\.map_reduce\(|\$where|\$text|\$geo|\$near|\$graphLookup", "special MongoDB feature: test this"),
     ]
@@ -1239,5 +1536,6 @@ def check(folder="."):
 
 
 if __name__ == "__main__":
-    import sys
+    if sys.argv[1:2] == ["run"] and len(sys.argv) > 2:
+        sys.exit(run(sys.argv[2:]))
     check(sys.argv[1] if len(sys.argv) > 1 else ".")

@@ -136,22 +136,9 @@ from tgmongo import MongoClient, AsyncIOMotorClient, GridFS, GridFSBucket
 
 **Backup:** Bot → token card → **🍃 Backup your MongoDB** → URL पाठवा → DB निवडा (`1,3,2,4`, `2-4`, `all`).
 
-**दुसऱ्या project मध्ये:**
+**दुसऱ्या project मध्ये (all-rounder):** `tgmongo.py` + `pymongo`, आणि Mongo env मध्ये `tgdb+https://TOKEN@SERVER`.
 
-1. `tgmongo.py` project मध्ये ठेवा (token card वरचं **📥 tgmongo.py** button) आणि `pip install pymongo`.
-2. Env मध्ये `tgdb+https://TOKEN@YOUR_SERVER` टाका. Variable चं नाव कोणतंही चालतं (उदा. आधीचं `MONGO_URL`), फक्त value बदला.
-3. Code:
-
-```python
-from tgmongo import MongoClient          # आधी: from pymongo import MongoClient
-client = MongoClient(os.environ["MONGO_URL"])
-db = client["mydb"]
-```
-
-किंवा imports न बदलता app च्या सुरुवातीला `import tgmongo; tgmongo.install()`. त्यानंतर `tgdb+` value tgmongo कडे आणि `mongodb://` value खऱ्या pymongo कडे जाते.
-
-* `MongoClient()` ला URL न देता वापरलं तर `tgmongo` क्रमाने `MONGO_URI`, `MONGODB_URI`, `TGDB_URI`, `TGBAK_TOKEN` वाचतो (`MONGO_URL` नाही).
-* URL च्या शेवटी `/dbname` लावू नका.
-* tgstorage server च्या स्वतःच्या `MONGO_URI` मध्ये खरा MongoDB URL तसाच ठेवा.
-* `get_default_database()` साठी env `TGDB_DB=mydb` द्या (नाहीतर `app`).
-* Switch करण्याआधी project तपासा: `python tgmongo.py .`
+* Python: app च्या सगळ्यात वर `import tgmongo; tgmongo.install()`. pymongo, motor, mongoengine, GridFS तसेच चालतात.
+* Node.js / इतर: `python3 tgmongo.py run node server.js` (code बदल नाही).
+* अनेक DB असतील तर env `TGDB_DB=mydb`.
+* Transactions आणि change streams या मार्गाने चालत नाहीत. काही क्वचित वापरले जाणारे commands "command not supported" देतील.
